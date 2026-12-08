@@ -314,6 +314,8 @@ const autoStart = require("./src/helpers/autoStart");
 const IPCHandlers = require("./src/helpers/ipcHandlers");
 // Debug HTTP-exchange logger IPC (self-registered to keep ipcHandlers.js clean).
 require("./brand/helpers/httpExchangeLog").registerHttpDebugIpc(ipcMain);
+// Brand: administrator-managed Oxeegen region + key (VDI / MSI machine file).
+require("./brand/helpers/machineConfig").install(ipcMain);
 const CliBridge = require("./src/helpers/cliBridge");
 const { createRegistryLoader } = require("./src/helpers/registryLoader");
 const { registerRegistryIpc } = require("./src/helpers/registryIpc");

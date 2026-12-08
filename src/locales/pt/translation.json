@@ -5,7 +5,8 @@
       "checking": "Verificando…",
       "valid": "Chave verificada",
       "invalid": "Chave inválida",
-      "sidebarDesc": "Chave de API da Oxeegen"
+      "sidebarDesc": "Chave de API da Oxeegen",
+      "managed": "Definida pelo seu administrador"
     },
     "health": {
       "ok": "Conectado",

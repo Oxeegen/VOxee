@@ -5,7 +5,8 @@
       "checking": "確認中…",
       "valid": "キーを確認しました",
       "invalid": "無効なキー",
-      "sidebarDesc": "Oxeegen API キー"
+      "sidebarDesc": "Oxeegen API キー",
+      "managed": "管理者によって設定されています"
     },
     "health": {
       "ok": "接続済み",

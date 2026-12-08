@@ -5,7 +5,8 @@
       "checking": "Wird überprüft…",
       "valid": "Schlüssel bestätigt",
       "invalid": "Ungültiger Schlüssel",
-      "sidebarDesc": "Oxeegen-API-Schlüssel"
+      "sidebarDesc": "Oxeegen-API-Schlüssel",
+      "managed": "Von Ihrem Administrator festgelegt"
     },
     "health": {
       "ok": "Verbunden",

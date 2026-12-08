@@ -5,7 +5,8 @@
       "checking": "验证中…",
       "valid": "密钥已验证",
       "invalid": "密钥无效",
-      "sidebarDesc": "Oxeegen API 密钥"
+      "sidebarDesc": "Oxeegen API 密钥",
+      "managed": "由您的管理员设置"
     },
     "health": {
       "ok": "已连接",

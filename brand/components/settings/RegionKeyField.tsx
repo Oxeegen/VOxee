@@ -11,6 +11,7 @@ import {
   setOxeegenRegionKey,
   autoSelectRegionForUnsetScopes,
 } from "./brandApiKey";
+import { getManagedOxeegenConfig, isRegionManaged } from "./brandManaged";
 
 export type RegionKeyStatus = "idle" | "checking" | "valid" | "invalid";
 
@@ -37,6 +38,16 @@ export default function RegionKeyField({
   const reqRef = useRef(0);
   const containerRef = useRef<HTMLDivElement>(null);
   const [flash, setFlash] = useState(false);
+  // Set by an administrator (VDI / MSI machine file): read-only, never saved.
+  const [managed, setManaged] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    void getManagedOxeegenConfig().then((c) => alive && setManaged(isRegionManaged(c, region)));
+    return () => {
+      alive = false;
+    };
+  }, [region]);
 
   useEffect(() => {
     onStatusChange?.(status);
@@ -102,11 +113,11 @@ export default function RegionKeyField({
   // Debounced persist + validate on change.
   useEffect(() => {
     const handle = setTimeout(() => {
-      void setOxeegenRegionKey(region, apiKey);
+      if (!managed) void setOxeegenRegionKey(region, apiKey);
       void validate(apiKey);
     }, 500);
     return () => clearTimeout(handle);
-  }, [apiKey, region, validate]);
+  }, [apiKey, region, validate, managed]);
 
   return (
     <div
@@ -119,7 +130,13 @@ export default function RegionKeyField({
         <span className="text-xs font-medium text-foreground">{BRAND.regions[region].label}</span>
         <RegionFlag region={region} className="w-4 h-3 shrink-0" />
       </div>
-      <ApiKeyInput apiKey={apiKey} setApiKey={setApiKey} />
+      {managed ? (
+        <p className="text-xs text-muted-foreground">
+          {t("brand.apiKey.managed", { defaultValue: "Set by your administrator" })}
+        </p>
+      ) : (
+        <ApiKeyInput apiKey={apiKey} setApiKey={setApiKey} />
+      )}
       {status !== "idle" && (
         <div className="flex items-center gap-1.5 text-xs">
           {status === "checking" && (

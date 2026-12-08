@@ -5,7 +5,8 @@
       "checking": "驗證中…",
       "valid": "金鑰已驗證",
       "invalid": "金鑰無效",
-      "sidebarDesc": "Oxeegen API 金鑰"
+      "sidebarDesc": "Oxeegen API 金鑰",
+      "managed": "由您的管理員設定"
     },
     "health": {
       "ok": "已連線",

@@ -15,6 +15,7 @@ import {
 } from "./components/onboarding/flow";
 import VoxeeAppIcon from "@brand/components/ui/VoxeeAppIcon";
 import { BRAND } from "@brand/config/brand";
+import { applyManagedOxeegenConfig } from "@brand/components/settings/brandManaged";
 import { useAuth } from "./hooks/useAuth";
 import { useControlPanelWindowDrag } from "./hooks/useControlPanelWindowDrag";
 import { useTheme } from "./hooks/useTheme";
@@ -133,6 +134,13 @@ function MainApp() {
   const isDictationPanel = !isControlPanel;
   // Covers every surface this window hosts: onboarding, reauth, the panel.
   useControlPanelWindowDrag(isControlPanel);
+
+  // Brand: apply an administrator-managed Oxeegen connection (VDI / MSI machine
+  // file) at every startup, so a rotated key reaches every scope.
+  useEffect(() => {
+    if (BRAND.showAccount) return;
+    void applyManagedOxeegenConfig().catch(() => {});
+  }, []);
 
   useEffect(() => {
     // Dictation supplies startup preferences, including on a hidden launch.

@@ -5,7 +5,8 @@
       "checking": "Vérification…",
       "valid": "Clé vérifiée",
       "invalid": "Clé invalide",
-      "sidebarDesc": "Clé API Oxeegen"
+      "sidebarDesc": "Clé API Oxeegen",
+      "managed": "Définie par votre administrateur"
     },
     "health": {
       "ok": "Connecté",

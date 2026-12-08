@@ -18,7 +18,7 @@ type Store = ReturnType<typeof useSettingsStore.getState>;
 
 // brandChoice id -> setter for that scope's custom API key. Transcription
 // contexts (dictation/meeting/upload) share the single customTranscriptionApiKey.
-const SCOPE_KEY_SETTERS: Record<string, (s: Store, key: string) => void> = {
+export const SCOPE_KEY_SETTERS: Record<string, (s: Store, key: string) => void> = {
   dictationCleanup: (s, k) => s.setCleanupCustomApiKey(k),
   dictationAgent: (s, k) => s.setDictationAgentCustomApiKey(k),
   chatIntelligence: (s, k) => s.setChatAgentCustomApiKey(k),

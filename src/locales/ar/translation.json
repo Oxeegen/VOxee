@@ -5,7 +5,8 @@
       "checking": "جارٍ التحقق…",
       "valid": "تم التحقق من المفتاح",
       "invalid": "مفتاح غير صالح",
-      "sidebarDesc": "مفتاح Oxeegen API"
+      "sidebarDesc": "مفتاح Oxeegen API",
+      "managed": "تم تعيينه من قبل المسؤول"
     },
     "health": {
       "ok": "متصل",

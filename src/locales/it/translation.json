@@ -5,7 +5,8 @@
       "checking": "Verifica…",
       "valid": "Chiave verificata",
       "invalid": "Chiave non valida",
-      "sidebarDesc": "Chiave API Oxeegen"
+      "sidebarDesc": "Chiave API Oxeegen",
+      "managed": "Impostata dal tuo amministratore"
     },
     "health": {
       "ok": "Connesso",

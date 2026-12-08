@@ -8,7 +8,17 @@ const UpdateHttpExecutor = require("./helpers/updateHttpExecutor");
 const brandConfig = require("../brand/config/brand.config.json");
 const brandUpdate = brandConfig.update || {};
 const UPDATE_FEED_URL = brandUpdate.feedUrl || process.env.OXEE_UPDATE_URL || null;
-const UPDATES_ENABLED = brandUpdate.enabled === true || UPDATE_FEED_URL !== null;
+// The .msi build is stamped `voxeeInstaller: "msi"` (extraMetadata): administrators
+// redeploy the next .msi, so the app never updates itself there.
+const IS_MSI_INSTALL = (() => {
+  try {
+    return require("../package.json").voxeeInstaller === "msi";
+  } catch {
+    return false;
+  }
+})();
+const UPDATES_ENABLED =
+  !IS_MSI_INSTALL && (brandUpdate.enabled === true || UPDATE_FEED_URL !== null);
 
 // electron-updater can only replace an AppImage on Linux; deb, rpm and tar.gz
 // installs are updated by the package manager instead.

@@ -136,6 +136,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
   httpDebugRecord: (exchange) => ipcRenderer.invoke("http-debug:record", exchange),
   httpDebugList: () => ipcRenderer.invoke("http-debug:list"),
   httpDebugClear: () => ipcRenderer.invoke("http-debug:clear"),
+  // Brand: whether an administrator manages the Oxeegen connection (never the keys).
+  brandGetManagedConfig: () => ipcRenderer.invoke("brand-managed-config"),
   onHttpDebugExchange: registerListener("http-debug:exchange", (callback) => (_event, data) =>
     callback(data)
   ),

@@ -3180,6 +3180,11 @@ declare global {
       getCortiKey?: () => Promise<string | null>;
       saveCortiKey?: (key: string) => Promise<SecretSaveResult>;
       // Brand (VOxee): the two Oxeegen region API keys.
+      brandGetManagedConfig?: () => Promise<{
+        managed: boolean;
+        region?: "eu" | "us" | "both";
+        regions?: Array<"eu" | "us">;
+      }>;
       getOxeegenEuKey?: () => Promise<string | null>;
       saveOxeegenEuKey?: (key: string) => Promise<SecretSaveResult>;
       getOxeegenUsKey?: () => Promise<string | null>;

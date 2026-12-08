@@ -5,7 +5,8 @@
       "checking": "Проверка…",
       "valid": "Ключ подтверждён",
       "invalid": "Неверный ключ",
-      "sidebarDesc": "API-ключ Oxeegen"
+      "sidebarDesc": "API-ключ Oxeegen",
+      "managed": "Задан вашим администратором"
     },
     "health": {
       "ok": "Подключено",

@@ -94,6 +94,63 @@ jobs:
             dist/latest.yml
           if-no-files-found: error
 
+  # Per-machine .msi for VDI / GPO / Intune (brand/msi/). Non-blocking: a failed
+  # .msi never holds back the release; the release job warns instead.
+  build-windows-msi:
+    needs: version
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24 # matches .nvmrc / CI (do not change major)
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Write brand .env from CI variables
+        shell: bash
+        run: |
+          cat > .env <<'ENV'
+          VITE_OXEE_EU_ENDPOINT=${{ vars.VITE_OXEE_EU_ENDPOINT }}
+          VITE_OXEE_EU_MODEL_TRANSCRIPTION=${{ vars.VITE_OXEE_EU_MODEL_TRANSCRIPTION }}
+          VITE_OXEE_EU_MODEL_DICTATION_CLEANUP=${{ vars.VITE_OXEE_EU_MODEL_DICTATION_CLEANUP }}
+          VITE_OXEE_EU_MODEL_DICTATION_AGENT=${{ vars.VITE_OXEE_EU_MODEL_DICTATION_AGENT }}
+          VITE_OXEE_EU_MODEL_DICTATION_TRANSLATION=${{ vars.VITE_OXEE_EU_MODEL_DICTATION_TRANSLATION }}
+          VITE_OXEE_EU_MODEL_NOTE_FORMATTING=${{ vars.VITE_OXEE_EU_MODEL_NOTE_FORMATTING }}
+          VITE_OXEE_EU_MODEL_CHAT_INTELLIGENCE=${{ vars.VITE_OXEE_EU_MODEL_CHAT_INTELLIGENCE }}
+          VITE_OXEE_US_ENDPOINT=${{ vars.VITE_OXEE_US_ENDPOINT }}
+          VITE_OXEE_US_MODEL_TRANSCRIPTION=${{ vars.VITE_OXEE_US_MODEL_TRANSCRIPTION }}
+          VITE_OXEE_US_MODEL_DICTATION_CLEANUP=${{ vars.VITE_OXEE_US_MODEL_DICTATION_CLEANUP }}
+          VITE_OXEE_US_MODEL_DICTATION_AGENT=${{ vars.VITE_OXEE_US_MODEL_DICTATION_AGENT }}
+          VITE_OXEE_US_MODEL_DICTATION_TRANSLATION=${{ vars.VITE_OXEE_US_MODEL_DICTATION_TRANSLATION }}
+          VITE_OXEE_US_MODEL_NOTE_FORMATTING=${{ vars.VITE_OXEE_US_MODEL_NOTE_FORMATTING }}
+          VITE_OXEE_US_MODEL_CHAT_INTELLIGENCE=${{ vars.VITE_OXEE_US_MODEL_CHAT_INTELLIGENCE }}
+          VITE_OXEE_DEBUG=0
+          ENV
+
+      - name: Build branded Windows .msi
+        shell: bash
+        env:
+          BRAND_VERSION: ${{ needs.version.outputs.version }}
+          BRAND_PUBLISH: never # release job uploads on the exact tag
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} # raises API rate limit for helper downloads
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npm run build:msi:brand
+
+      - name: Add the administrator scripts beside the .msi
+        shell: bash
+        run: cp brand/msi/new-voxee-mst.ps1 brand/msi/voxee-machine-config.ps1 dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows-msi
+          path: |
+            dist/*.msi
+            dist/*.ps1
+          if-no-files-found: error
+
   build-linux:
     needs: version
     runs-on: ubuntu-latest
@@ -154,7 +211,9 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [version, build-windows, build-linux]
+    needs: [version, build-windows, build-linux, build-windows-msi]
+    # The .msi job is optional: release as soon as both installers built.
+    if: ${{ !cancelled() && needs.build-windows.result == 'success' && needs.build-linux.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -172,6 +231,9 @@ jobs:
         run: |
           shopt -s nullglob
           assets=(artifacts/*/*)
+          if [ -z "$(ls artifacts/dist-windows-msi/*.msi 2>/dev/null)" ]; then
+            echo "::warning::No .msi in this release (the build-windows-msi job failed)."
+          fi
           if [ ${#assets[@]} -eq 0 ]; then
             echo "No build artifacts downloaded" >&2
             exit 1

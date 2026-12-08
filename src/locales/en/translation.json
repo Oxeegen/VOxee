@@ -5,7 +5,8 @@
       "checking": "Verifying…",
       "valid": "Key verified",
       "invalid": "Invalid key",
-      "sidebarDesc": "Oxeegen API key"
+      "sidebarDesc": "Oxeegen API key",
+      "managed": "Set by your administrator"
     },
     "health": {
       "ok": "Connected",
