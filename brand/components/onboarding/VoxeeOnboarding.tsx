@@ -8,11 +8,11 @@ import {
   Brain,
   Sliders,
   Keyboard,
-  Rocket,
+  Zap as Rocket,
   ChevronLeft,
   ChevronRight,
   Check,
-} from "lucide-react";
+} from "@/components/icons";
 import StepProgress from "@/components/ui/StepProgress";
 import { Button } from "@/components/ui/button";
 import { BRAND } from "@brand/config/brand";

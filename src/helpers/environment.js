@@ -5,23 +5,11 @@ const { app } = require("electron");
 const debugLogger = require("./debugLogger");
 const { normalizeUiLanguage } = require("./i18nMain");
 const secretCrypto = require("./secretCrypto");
-const { BYOK_API_KEYS } = require("../config/secretKeys");
+const { BYOK_API_KEYS, SECRET_STORE_KEYS_BY_ENV } = require("../config/secretKeys");
 const brandConfig = require("../../brand/config/brand.config.json");
+const { broadcastToWindows } = require("./windowBroadcast");
 
-const SECRET_KEYS = [
-  ...BYOK_API_KEYS.map((k) => k.env),
-  "ASSEMBLYAI_API_KEY",
-  "DEEPGRAM_API_KEY",
-  "CORTI_CLIENT_ID",
-  "CORTI_CLIENT_SECRET",
-  "CUSTOM_TRANSCRIPTION_API_KEY",
-  "CUSTOM_CLEANUP_API_KEY",
-  "BEDROCK_ACCESS_KEY_ID",
-  "BEDROCK_SECRET_ACCESS_KEY",
-  "BEDROCK_SESSION_TOKEN",
-  "AZURE_OPENAI_API_KEY",
-  "VERTEX_API_KEY",
-];
+const SECRET_KEYS = Object.keys(SECRET_STORE_KEYS_BY_ENV);
 
 const SECRET_KEY_SET = new Set(SECRET_KEYS);
 
@@ -29,6 +17,7 @@ const PERSISTED_KEYS = [
   ...SECRET_KEYS,
   "LOCAL_TRANSCRIPTION_PROVIDER",
   "PARAKEET_MODEL",
+  "DICTATION_LANGUAGE",
   "LOCAL_WHISPER_MODEL",
   "CLEANUP_PROVIDER",
   "LOCAL_CLEANUP_MODEL",
@@ -37,7 +26,6 @@ const PERSISTED_KEYS = [
   "LLAMA_GPU_BACKEND",
   "LLAMA_VULKAN_ENABLED",
   "DICTATION_KEY",
-  "CHAT_AGENT_KEY",
   "VOICE_AGENT_KEY",
   "TRANSLATION_KEY",
   "MEETING_KEY",
@@ -48,6 +36,10 @@ const PERSISTED_KEYS = [
   "UI_LANGUAGE",
   "WHISPER_CUDA_ENABLED",
   "WHISPER_VULKAN_ENABLED",
+  "WHISPER_VULKAN_DEVICE",
+  "WHISPER_GPU_FAILED",
+  "WHISPER_GPU_FAILED_REASON_CUDA",
+  "WHISPER_GPU_FAILED_REASON_VULKAN",
   "WHISPER_THREADS",
   "TRANSCRIPTION_GPU_UUID",
   "INTELLIGENCE_GPU_UUID",
@@ -58,11 +50,23 @@ const PERSISTED_KEYS = [
   "AZURE_OPENAI_API_VERSION",
   "VERTEX_PROJECT",
   "VERTEX_LOCATION",
+  // Written by the Settings debug toggle (set-debug-logging)
+  "OPENWHISPR_LOG_LEVEL",
+  // "bundled" turns off model catalog updates (Settings privacy toggle, or managed installs)
+  "OPENWHISPR_MODEL_REGISTRY_MODE",
 ];
+
+// .env holds one KEY=value line per setting. dotenv starts a new line at CR,
+// LF, U+2028 and U+2029, so a value holding one would add variables of its
+// sender's choosing; NUL can't be held by an environment variable at all.
+const ENV_UNSAFE_VALUE = /[\r\n\u2028\u2029\0]/;
 
 // Module-level so writes are serialized across all instances — hotkeyManager
 // creates its own EnvironmentManager alongside the main.js singleton.
 let envWriteQueue = Promise.resolve();
+const secretWriteQueues = new Map();
+const secretVersions = new Map();
+const failedPersistKeys = new Set();
 
 class EnvironmentManager {
   constructor() {
@@ -153,8 +157,6 @@ class EnvironmentManager {
       return;
     }
 
-    process.env[envVarName] = value;
-
     const dir = this._getSecureKeysDir();
     await fsPromises.mkdir(dir, { recursive: true });
 
@@ -167,7 +169,6 @@ class EnvironmentManager {
   }
 
   async _deleteSecretKey(envVarName) {
-    delete process.env[envVarName];
     try {
       await fsPromises.unlink(this._getSecretFilePath(envVarName));
     } catch (error) {
@@ -234,9 +235,19 @@ class EnvironmentManager {
     let envContent = "# OpenWhispr Environment Variables\n";
     for (const key of PERSISTED_KEYS) {
       if (stripSecrets && SECRET_KEY_SET.has(key)) continue;
-      if (process.env[key]) {
-        envContent += `${key}=${process.env[key]}\n`;
+      if (!process.env[key]) continue;
+      let value =
+        key === "SELF_HOSTED_STT_HEADERS" && !process.env[key].startsWith("base64:")
+          ? `base64:${Buffer.from(process.env[key], "utf8").toString("base64")}`
+          : process.env[key];
+      // A trailing line break (a pasted key) was always dropped when read back.
+      value = value.replace(/[\r\n]+$/, "");
+      if (!value) continue;
+      if (ENV_UNSAFE_VALUE.test(value)) {
+        debugLogger.warn("Not persisting a .env value with a line break", { key }, "environment");
+        continue;
       }
+      envContent += `${key}=${value}\n`;
     }
     const tmpPath = `${envPath}.tmp`;
     await fsPromises.writeFile(tmpPath, envContent, "utf8");
@@ -248,36 +259,70 @@ class EnvironmentManager {
   }
 
   _saveKey(envVarName, key) {
-    if (SECRET_KEY_SET.has(envVarName) && this._encryptionAvailable()) {
-      this._saveSecretKey(envVarName, key).catch((error) => {
+    if (typeof key !== "string") return { success: false, code: "INVALID_SECRET" };
+    const changed = this._getKey(envVarName) !== key;
+    // Publish in-memory truth synchronously; queued disk writes must never restore old values.
+    if (key) process.env[envVarName] = key;
+    else delete process.env[envVarName];
+    if (!SECRET_KEY_SET.has(envVarName)) return { success: true };
+
+    if (!changed && !failedPersistKeys.has(envVarName)) {
+      const version = secretVersions.get(envVarName) ?? 0;
+      const pending = secretWriteQueues.get(envVarName);
+      if (!pending) return Promise.resolve({ success: true, version });
+      return pending.then(
+        () => ({ success: true, version }),
+        () => ({ success: false, code: "SECRET_PERSIST_FAILED", version })
+      );
+    }
+
+    const version = changed
+      ? (secretVersions.get(envVarName) ?? 0) + 1
+      : (secretVersions.get(envVarName) ?? 0);
+    if (changed) {
+      secretVersions.set(envVarName, version);
+      try {
+        broadcastToWindows("secret-key-changed", {
+          key: SECRET_STORE_KEYS_BY_ENV[envVarName],
+          version,
+        });
+      } catch {
+        debugLogger.warn(
+          "Failed to publish credential metadata",
+          { key: envVarName },
+          "environment"
+        );
+      }
+    }
+    const persist = (secretWriteQueues.get(envVarName) ?? Promise.resolve())
+      .catch(() => {})
+      .then(() =>
+        this._encryptionAvailable()
+          ? this._saveSecretKey(envVarName, key)
+          : this._writeEnvFileAtomic(path.join(app.getPath("userData"), ".env"))
+      );
+    secretWriteQueues.set(envVarName, persist);
+    return persist.then(
+      () => {
+        if (secretWriteQueues.get(envVarName) === persist) {
+          secretWriteQueues.delete(envVarName);
+          failedPersistKeys.delete(envVarName);
+        }
+        return { success: true, version };
+      },
+      (error) => {
+        if (secretWriteQueues.get(envVarName) === persist) {
+          secretWriteQueues.delete(envVarName);
+          failedPersistKeys.add(envVarName);
+        }
         debugLogger.error(
-          "Failed to persist encrypted secret",
+          "Failed to persist secret",
           { key: envVarName, error: error.message },
           "environment"
         );
-      });
-    } else if (key) {
-      process.env[envVarName] = key;
-    } else {
-      delete process.env[envVarName];
-    }
-    return { success: true };
-  }
-
-  getAssemblyAIKey() {
-    return this._getKey("ASSEMBLYAI_API_KEY");
-  }
-
-  saveAssemblyAIKey(key) {
-    return this._saveKey("ASSEMBLYAI_API_KEY", key);
-  }
-
-  getDeepgramKey() {
-    return this._getKey("DEEPGRAM_API_KEY");
-  }
-
-  saveDeepgramKey(key) {
-    return this._saveKey("DEEPGRAM_API_KEY", key);
+        return { success: false, code: "SECRET_PERSIST_FAILED", version };
+      }
+    );
   }
 
   getCortiClientId() {
@@ -294,6 +339,17 @@ class EnvironmentManager {
 
   saveCortiClientSecret(key) {
     return this._saveKey("CORTI_CLIENT_SECRET", key);
+  }
+
+  getSelfHostedSttHeaders() {
+    const value = this._getKey("SELF_HOSTED_STT_HEADERS");
+    return value.startsWith("base64:")
+      ? Buffer.from(value.slice(7), "base64").toString("utf8")
+      : value;
+  }
+
+  saveSelfHostedSttHeaders(value) {
+    return this._saveKey("SELF_HOSTED_STT_HEADERS", value);
   }
 
   getCustomTranscriptionKey() {
@@ -402,20 +458,16 @@ class EnvironmentManager {
     return result;
   }
 
-  getAgentKey() {
-    // TODO: drop AGENT_KEY fallback after 2 releases.
-    return this._getKey("CHAT_AGENT_KEY") || this._getKey("AGENT_KEY");
-  }
-
-  saveAgentKey(key) {
-    delete process.env.AGENT_KEY;
-    const result = this._saveKey("CHAT_AGENT_KEY", key);
-    this.saveAllKeysToEnvFile().catch(() => {});
-    return result;
-  }
-
   getVoiceAgentKey() {
-    return this._getKey("VOICE_AGENT_KEY");
+    const key = this._getKey("VOICE_AGENT_KEY");
+    if (key) return key;
+    // The chat-agent window is gone; its hotkey now opens the assistant by voice.
+    const legacy = this._getKey("CHAT_AGENT_KEY");
+    if (legacy) {
+      this.saveVoiceAgentKey(legacy);
+      delete process.env.CHAT_AGENT_KEY;
+    }
+    return legacy;
   }
 
   saveVoiceAgentKey(key) {
@@ -461,7 +513,7 @@ class EnvironmentManager {
   }
 
   saveFloatingIconAutoHide(enabled) {
-    const result = this._saveKey("FLOATING_ICON_AUTO_HIDE", String(enabled));
+    const result = this._saveKey("FLOATING_ICON_AUTO_HIDE", String(enabled === true));
     this.saveAllKeysToEnvFile().catch(() => {});
     return result;
   }
@@ -471,7 +523,7 @@ class EnvironmentManager {
   }
 
   saveStartMinimized(enabled) {
-    const result = this._saveKey("START_MINIMIZED", String(enabled));
+    const result = this._saveKey("START_MINIMIZED", String(enabled === true));
     this.saveAllKeysToEnvFile().catch(() => {});
     return result;
   }
@@ -483,13 +535,17 @@ class EnvironmentManager {
   }
 
   savePanelStartPosition(position) {
-    const result = this._saveKey("PANEL_START_POSITION", position);
+    const valid = ["bottom-right", "center", "bottom-left"].includes(position)
+      ? position
+      : "bottom-right";
+    const result = this._saveKey("PANEL_START_POSITION", valid);
     this.saveAllKeysToEnvFile().catch(() => {});
     return result;
   }
 
-  getUiLanguage() {
-    return normalizeUiLanguage(this._getKey("UI_LANGUAGE"));
+  getUiLanguage(fallbackLanguage = "") {
+    const language = this._getKey("UI_LANGUAGE") || fallbackLanguage;
+    return language ? normalizeUiLanguage(language) : "";
   }
 
   saveUiLanguage(language) {
@@ -504,6 +560,91 @@ class EnvironmentManager {
     await this._writeEnvFileAtomic(envPath);
     require("dotenv").config({ path: envPath });
     return { success: true, path: envPath };
+  }
+
+  saveDebugLogging(enabled) {
+    const logLevel = enabled ? "debug" : "info";
+    const envPath = path.join(app.getPath("userData"), ".env");
+    // Queue the entire read-modify-write so other saves cannot restore a stale level.
+    envWriteQueue = envWriteQueue
+      .catch(() => {})
+      .then(async () => {
+        let content = "";
+        try {
+          content = await fsPromises.readFile(envPath, "utf8");
+        } catch (error) {
+          if (error.code !== "ENOENT") throw error;
+        }
+
+        const lines = content.split("\n");
+        const logLevelIndex = lines.findIndex((line) =>
+          line.trim().startsWith("OPENWHISPR_LOG_LEVEL=")
+        );
+        const logLevelLine = `OPENWHISPR_LOG_LEVEL=${logLevel}`;
+        if (logLevelIndex !== -1) {
+          lines[logLevelIndex] = logLevelLine;
+        } else {
+          if (lines[lines.length - 1] !== "") lines.push("");
+          lines.push(logLevelLine);
+        }
+
+        const tmpPath = `${envPath}.tmp`;
+        await fsPromises.writeFile(tmpPath, lines.join("\n"), "utf8");
+        await fsPromises.rename(tmpPath, envPath);
+        process.env.OPENWHISPR_LOG_LEVEL = logLevel;
+      });
+    return envWriteQueue;
+  }
+
+  // Off keeps the app on its bundled model catalog: no cached update, no network check.
+  saveModelRegistryUpdates(enabled) {
+    if (enabled) {
+      delete process.env.OPENWHISPR_MODEL_REGISTRY_MODE;
+      return this.removeKeyFromEnvFile("OPENWHISPR_MODEL_REGISTRY_MODE");
+    }
+    process.env.OPENWHISPR_MODEL_REGISTRY_MODE = "bundled";
+    return this._writeEnvFileAtomic(path.join(app.getPath("userData"), ".env"));
+  }
+
+  async clearAllPersistedData() {
+    await Promise.allSettled([...secretWriteQueues.values(), envWriteQueue]);
+    failedPersistKeys.clear();
+    for (const envVarName of PERSISTED_KEYS) {
+      delete process.env[envVarName];
+    }
+    delete process.env.CUSTOM_REASONING_API_KEY;
+
+    await Promise.all([
+      fsPromises.rm(path.join(app.getPath("userData"), ".env"), { force: true }),
+      fsPromises.rm(this._getSecureKeysDir(), { recursive: true, force: true }),
+    ]);
+    return { success: true };
+  }
+
+  // Removes a single key's line from .env, preserving every other line
+  // verbatim. saveAllKeysToEnvFile() would instead regenerate the file from
+  // PERSISTED_KEYS, dropping hand-added lines and materializing session/shell
+  // env values into the file.
+  removeKeyFromEnvFile(key) {
+    const envPath = path.join(app.getPath("userData"), ".env");
+    envWriteQueue = envWriteQueue.catch(() => {}).then(() => this._removeKeyLine(envPath, key));
+    return envWriteQueue;
+  }
+
+  async _removeKeyLine(envPath, key) {
+    let content;
+    try {
+      content = await fsPromises.readFile(envPath, "utf8");
+    } catch {
+      return; // No .env — nothing to remove.
+    }
+    const keyLine = new RegExp(`^\\s*(?:export\\s+)?${key}\\s*=`);
+    const lines = content.split("\n");
+    const kept = lines.filter((line) => !keyLine.test(line));
+    if (kept.length === lines.length) return;
+    const tmpPath = `${envPath}.tmp`;
+    await fsPromises.writeFile(tmpPath, kept.join("\n"), "utf8");
+    await fsPromises.rename(tmpPath, envPath);
   }
 }
 

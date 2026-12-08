@@ -103,10 +103,14 @@ class MenuManager {
           label: i18nMain.t("menu.help"),
           submenu: [
             {
+              label: i18nMain.t("menu.sendFeedback"),
+              click: () => onOpenSettings?.("help"),
+            },
+            {
               label: i18nMain.t("menu.learnMore"),
               click: async () => {
-                const { shell } = require("electron");
-                await shell.openExternal("https://github.com/OpenWhispr/openwhispr");
+                const { openExternalUrl } = require("./externalUrlOpener");
+                await openExternalUrl("https://github.com/OpenWhispr/openwhispr");
               },
             },
           ],

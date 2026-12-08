@@ -1,6 +1,10 @@
 {
   "appId": "com.gizmolabs.openwhispr",
   "afterPack": "scripts/afterPack.js",
+  "afterSign": "scripts/afterSign.js",
+  "extraMetadata": {
+    "windowsTrayIdentity": true
+  },
   "productName": "OpenWhispr",
   "protocols": {
     "name": "OpenWhispr Protocol",
@@ -16,6 +20,8 @@
     "preload.js",
     "package.json",
     "brand/**/*",
+    "model-registry/lib/cohereOnnxManifest.cjs",
+    "model-registry/lib/qwen3AsrManifest.cjs",
     "node_modules/**/*",
     "src/dist/**/*",
     "src/helpers/**/*",
@@ -26,6 +32,8 @@
     "src/hooks/**/*",
     "src/models/**/*",
     "src/services/localReasoningBridge.js",
+    "src/services/transcriptionBaseUrl.ts",
+    "src/stores/policyRules.ts",
     "src/types/**/*",
     "src/utils.js",
     "src/utils/**/*",
@@ -96,22 +104,30 @@
   ],
   "extraResources": [
     ".env",
-    "src/assets/**/*",
+    {
+      "from": "src/assets",
+      "to": "src/assets",
+      "filter": ["**/*", "!fonts/yowza/**"]
+    },
     {
       "from": "resources/bin/",
       "to": "bin/",
       "filter": [
         "whisper-cpp-*",
         "whisper-server-*",
-        "llama-server-*",
+        "llama/**",
         "sherpa-onnx-*",
+        "parakeet-coreml-*",
         "yt-dlp-*",
         "qdrant-*",
         "macos-audio-tap",
         "macos-globe-listener",
         "macos-fast-paste",
         "macos-mic-listener",
+        "macos-managed-policy",
+        "macos-calendar-listener",
         "macos-text-monitor",
+        "macos-window-bounds",
         "macos-media-remote",
         "MediaRemoteAdapter.framework/**",
         "linux-fast-paste",
@@ -162,24 +178,21 @@
       "CFBundleIconName": "openwhispr",
       "NSMicrophoneUsageDescription": "OpenWhispr uses the microphone to capture your voice for transcription.",
       "NSAudioCaptureUsageDescription": "OpenWhispr uses system audio to capture other participants' audio from calls and meetings.",
-      "NSAccessibilityUsageDescription": "OpenWhispr needs accessibility permissions to paste transcribed text into other applications."
+      "NSAccessibilityUsageDescription": "OpenWhispr needs accessibility permissions to paste transcribed text into other applications.",
+      "NSCalendarsUsageDescription": "OpenWhispr reads your calendar to detect upcoming meetings and link meeting notes to events.",
+      "NSCalendarsFullAccessUsageDescription": "OpenWhispr reads your calendar to detect upcoming meetings and link meeting notes to events."
     }
   },
   "win": {
-    "target": ["nsis", "portable"],
+    "target": ["nsis"],
     "icon": "src/assets/icon.ico",
+    "forceCodeSigning": true,
     "azureSignOptions": {
       "endpoint": "https://eus.codesigning.azure.net/",
       "certificateProfileName": "openwhispr-release",
       "codeSigningAccountName": "OpenWhispr",
       "publisherName": "CN=Gizmo Labs Inc., O=Gizmo Labs Inc., L=Wilmington, S=Delaware, C=US"
-    },
-    "extraResources": [
-      {
-        "from": "resources/bin/nircmd.exe",
-        "to": "bin/nircmd.exe"
-      }
-    ]
+    }
   },
   "linux": {
     "target": ["AppImage", "deb", "rpm", "tar.gz"],

@@ -1,8 +1,9 @@
-import { useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Check,
   ChevronRight,
+  Copy,
   ExternalLink,
   FileText,
   Folder,
@@ -14,12 +15,17 @@ import {
   Pencil,
   Plus,
   Search,
+  Settings,
   Share2,
-  Smile,
   Trash2,
   Users,
-} from "lucide-react";
+} from "../icons";
+import { FolderNotesPopover } from "./FolderNotesPopover";
+import { sidebarFolderNotes } from "./sidebarFolderNotes";
 import { Button } from "../ui/button";
+import ThemedEmptyIllustration from "../ui/ThemedEmptyIllustration";
+import sharedSpaceEmptyLight from "../../assets/empty-states/notes-shared-space-light.svg";
+import sharedSpaceEmptyDark from "../../assets/empty-states/notes-shared-space-dark.svg";
 import {
   DropdownMenu,
   DropdownMenuTrigger,
@@ -31,38 +37,63 @@ import {
   DropdownMenuSeparator,
 } from "../ui/dropdown-menu";
 import { ConfirmDialog } from "../ui/dialog";
+import { Popover, PopoverContent, PopoverTrigger } from "../ui/popover";
 import { useDialogs } from "../../hooks/useDialogs";
 import { useToast } from "../ui/useToast";
 import { useNoteDragAndDrop, type NoteMoveTarget } from "../../hooks/useNoteDragAndDrop";
 import { useTeamSpacesCapability } from "../../hooks/useTeamSpacesCapability";
+import { useCanCreateTeamSpace } from "../../hooks/useCanCreateTeamSpace";
 import { useAuth } from "../../hooks/useAuth";
-import { useWorkspace } from "../../hooks/useWorkspace";
-import { EmojiPickerInput } from "./EmojiPickerInput";
+import { useSpacesInWorkspaceScope, useWorkspace } from "../../hooks/useWorkspace";
+import {
+  folderRowTree,
+  privateSectionDropTarget,
+  privateSectionFolders,
+  privateSectionSpaces,
+  privateSectionTarget,
+  spaceFolderRows,
+  type PrivateFolderGroup,
+} from "../../lib/privateSection";
+import SpaceSettingsDialog from "./SpaceSettingsDialog";
 import {
   canChangeSpaceNoteScope,
   canDeleteSpaceNote,
-  canManageSpace,
-  canManageWorkspace,
-  canMoveBetweenSpaces,
   canMoveOrDeleteSpaceFolder,
+  spaceTransferAction,
+  type SpaceTransfer,
 } from "../../lib/spacePermissions";
+import { spaceCan, workspaceCan } from "../../lib/capabilities";
 import {
   canOrganizeNote as canOrganizeSharedNote,
   resolveNotePermission,
   sharedNoteBlocksDelete,
 } from "../../lib/notePermissions";
-import { groupTeamSpacesByWorkspace } from "../../lib/workspaceSelection";
 import { localMutationErrorKey } from "../../lib/localMutationError";
-import { readIsSubscribed, subscribeIsSubscribed } from "../../lib/subscriptionFlag";
-import { deleteSpace, renameSpace } from "../../services/spaceActions";
 import { useSettingsStore } from "../../stores/settingsStore";
 import { cn } from "../lib/utils";
-import { formatRelativeTime } from "../../utils/dateFormatting";
 import { getCachedPlatform } from "../../utils/platform";
 import CreateSpaceDialog from "./CreateSpaceDialog";
 import DeleteSpaceDialog from "./DeleteSpaceDialog";
-import SpaceMembersDialog from "./SpaceMembersDialog";
-import type { FolderItem, NoteItem, SpaceItem, WorkspaceRole } from "../../types/electron";
+import { treeHorizontalIntent, treeRowActionClearanceStyle } from "./treeDirection";
+import {
+  defaultFolderDisplayName,
+  folderMatchesQuery,
+  folderPathLabel,
+  folderTree,
+  folderMutationErrorDescription,
+  joinFolderPath,
+} from "./shared";
+import type {
+  DeviceNoteFolder,
+  DeviceNoteSummary,
+  FolderItem,
+  FolderNameClash,
+  MoveRefusalCode,
+  NoteItem,
+  NoteMutationResult,
+  SpaceItem,
+  Workspace,
+} from "../../types/electron";
 import {
   folderContainerKey,
   spaceContainerKey,
@@ -74,6 +105,7 @@ import {
   useExpandedContainers,
   useActiveContext,
   useActiveNoteId,
+  useActiveNote,
   useIsTreeLoading,
   setActiveContext,
   setActiveNoteId,
@@ -84,29 +116,55 @@ import {
   renameFolder,
   deleteFolder,
   moveFolderToSpace,
+  setFolderParent,
   getNoteFromStore,
   getFoldersValue,
   getSpacesValue,
+  openNote,
   useShareCache,
 } from "../../stores/noteStore";
+import { useDeviceNotesStore, type DeviceNotesMoveRequest } from "../../stores/deviceNotesStore";
+import { recordingNoteInFolders } from "../../stores/meetingRecordingStore";
+
+// A folder row's notes: those of every folder it stands for (one, except in the
+// Private section; see privateSectionFolders).
+function folderRowNotes(
+  members: FolderItem[],
+  notesByContainer: Record<string, NoteItem[]>,
+  folderCounts: Record<number, number>,
+  activeNote: NoteItem | null
+): { notes: NoteItem[]; hiddenCount: number; total: number; count: number } {
+  const loaded = (folder: FolderItem): NoteItem[] | undefined =>
+    notesByContainer[folderContainerKey(folder.id)];
+  const notes = members.flatMap((folder) => loaded(folder) ?? []);
+  const total = members.reduce(
+    (sum, folder) => sum + (folderCounts[folder.id] ?? loaded(folder)?.length ?? 0),
+    0
+  );
+  const count = members.reduce((sum, folder) => sum + (folderCounts[folder.id] ?? 0), 0);
+  const activeFolderId =
+    members.find((folder) => folder.id === activeNote?.folder_id)?.id ?? members[0].id;
+  return { ...sidebarFolderNotes(notes, activeNote, activeFolderId, total), total, count };
+}
 
 const FOLDER_INPUT_CLASS =
   "w-full h-6 bg-foreground/5 dark:bg-white/5 rounded px-2 text-xs text-foreground outline-none border border-primary/30 focus:border-primary/50";
 
 const ROW_BASE_CLASS =
-  "group relative flex items-center gap-1.5 rounded-md cursor-pointer select-none " +
+  "group relative flex items-center gap-2 rounded-md cursor-pointer select-none " +
   "transition-colors duration-150 outline-none focus-visible:ring-1 focus-visible:ring-ring/30";
 
+// Button forces svg children to 16px; these 20px controls want the 12px icon they pass.
 const KEBAB_BUTTON_CLASS =
-  "h-5 w-5 rounded-sm opacity-0 group-hover:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100 " +
-  "transition-opacity text-muted-foreground/60 dark:text-muted-foreground/40 " +
+  "h-5 w-5 rounded-sm [&_svg]:size-3! opacity-0 group-hover:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100 " +
+  "transition-opacity text-muted-foreground/70 dark:text-muted-foreground/70 " +
   "hover:text-foreground/60 hover:bg-foreground/5 active:bg-foreground/8";
 
-const KEBAB_TRIGGER_CLASS = cn(KEBAB_BUTTON_CLASS, "absolute right-1.5");
+const KEBAB_TRIGGER_CLASS = cn(KEBAB_BUTTON_CLASS, "absolute end-1.5");
 
 const HOVER_REVEAL_BUTTON_CLASS =
-  "h-5 w-5 rounded-sm opacity-0 focus-visible:opacity-100 transition-opacity " +
-  "text-muted-foreground/60 dark:text-muted-foreground/40 hover:text-foreground/60 " +
+  "h-5 w-5 rounded-sm [&_svg]:size-3! opacity-0 focus-visible:opacity-100 transition-opacity " +
+  "text-muted-foreground/70 dark:text-muted-foreground/70 hover:text-foreground/60 " +
   "hover:bg-foreground/5 active:bg-foreground/8";
 
 const MENU_ITEM_CLASS = "text-xs gap-2 rounded-md px-2 py-1";
@@ -122,22 +180,32 @@ const SUB_TRIGGER_CLASS = cn(
 
 type TFn = (key: string, options?: Record<string, unknown>) => string;
 
+export type TreeLevel = 1 | 2 | 3 | 4;
+
+// Inline-start indent by row kind and depth inside its space (0 = directly in
+// the space). A subfolder sits with its parent's notes, and its own rows sit
+// 24px further in. Inline folder inputs take the folder indent.
+const ROW_INDENT: Record<
+  "personal" | "team",
+  Record<"folder" | "note" | "more", Record<number, string>>
+> = {
+  personal: {
+    folder: { 0: "ps-2", 1: "ps-8" },
+    note: { 0: "ps-[30px]", 1: "ps-8", 2: "ps-14" },
+    more: { 1: "ps-8", 2: "ps-14" },
+  },
+  team: {
+    folder: { 0: "ps-[14px]", 1: "ps-10" },
+    note: { 0: "ps-[14px]", 1: "ps-10", 2: "ps-16" },
+    more: { 1: "ps-[42px]", 2: "ps-16" },
+  },
+};
+
 type TreeRow =
+  | { type: "more"; key: string; folder: FolderItem; parentKey: string; level: TreeLevel }
   | { type: "space"; key: string; space: SpaceItem; parentKey?: undefined }
-  | {
-      type: "folder";
-      key: string;
-      folder: FolderItem;
-      parentKey?: string;
-      level: 1 | 2;
-    }
-  | {
-      type: "note";
-      key: string;
-      note: NoteItem;
-      parentKey?: string;
-      level: 1 | 2 | 3;
-    };
+  | { type: "folder"; key: string; folder: FolderItem; parentKey?: string; level: TreeLevel }
+  | { type: "note"; key: string; note: NoteItem; parentKey?: string; level: TreeLevel };
 
 interface DropHandlers {
   onDragOver: (e: React.DragEvent) => void;
@@ -146,7 +214,7 @@ interface DropHandlers {
   onDrop: (e: React.DragEvent) => void;
 }
 
-interface RowA11yProps {
+export interface RowA11yProps {
   tabIndex: number;
   rowRef: (el: HTMLDivElement | null) => void;
   onKeyDown: (e: React.KeyboardEvent<HTMLDivElement>) => void;
@@ -154,13 +222,13 @@ interface RowA11yProps {
 }
 
 interface SpacesTreeProps {
+  onFlushPendingSaves?: (noteId: number) => Promise<void>;
   onDeleteNote: (id: number) => void;
-  onMoveNote: (noteId: number, target: NoteMoveTarget) => Promise<void>;
+  /** Moves the note; a result with `success: false` is a move main refused. */
+  onMoveNote: (noteId: number, target: NoteMoveTarget) => Promise<NoteMutationResult | void>;
   onCreateFolderAndMove: (noteId: number, folderName: string) => void;
   onNewNote: (spaceId: number, folderId: number | null) => void;
   onShowStructureIntro?: () => void;
-  onUpgrade?: () => void;
-  onOpenWorkspaceBilling?: (workspaceId: string) => void;
 }
 
 function spaceDisplayName(space: SpaceItem, t: TFn): string {
@@ -174,6 +242,7 @@ function getFileManagerName(): string {
 
 function SectionHeader({
   label,
+  icon,
   action,
   className,
   expanded,
@@ -184,6 +253,8 @@ function SectionHeader({
   isDropSuccess,
 }: {
   label: string;
+  /** Resting icon shown in the chevron slot; the chevron appears on hover. */
+  icon?: React.ReactNode;
   action?: React.ReactNode;
   className?: string;
   expanded?: boolean;
@@ -193,15 +264,16 @@ function SectionHeader({
   isDragOver?: boolean;
   isDropSuccess?: boolean;
 }) {
+  // All-caps has no descenders, so its optical centre sits ~1px above the line box.
   const labelClassName =
-    "text-[10px] font-semibold uppercase tracking-wide text-foreground/50 select-none";
+    "translate-y-px text-[11px] font-medium uppercase tracking-[0.08em] text-foreground/55 select-none";
 
   return (
     <div
       role="none"
       {...dropHandlers}
       className={cn(
-        "flex items-center justify-between h-6 px-2 mt-1 rounded-md",
+        "group flex items-center justify-between h-7 px-2 rounded-md",
         isDragOver && DROP_TARGET_CLASS,
         isDropSuccess && DROP_SUCCESS_CLASS,
         className
@@ -213,16 +285,26 @@ function SectionHeader({
           type="button"
           aria-expanded={expanded}
           onClick={onToggle}
-          className="flex h-full min-w-0 items-center gap-1 rounded-sm outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring/30"
+          className="flex h-full min-w-0 items-center gap-2 rounded-sm outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring/30"
         >
-          <ChevronRight
-            size={11}
+          <span
             aria-hidden="true"
-            className={cn(
-              "shrink-0 text-foreground/40 transition-transform duration-150",
-              expanded && "rotate-90"
+            className="relative h-4 w-4 flex items-center justify-center shrink-0"
+          >
+            {icon && (
+              <span className="absolute inset-0 flex items-center justify-center transition-opacity duration-150 group-hover:opacity-0">
+                {icon}
+              </span>
             )}
-          />
+            <ChevronRight
+              size={12}
+              className={cn(
+                "text-foreground/60 transition-all duration-150",
+                expanded ? "rotate-90" : "rtl:rotate-180",
+                icon && "opacity-0 group-hover:opacity-100"
+              )}
+            />
+          </span>
           <span className={labelClassName}>{label}</span>
         </button>
       ) : (
@@ -263,7 +345,19 @@ function TreeChildren({
   );
 }
 
-function Chevron({ isExpanded, onToggle }: { isExpanded: boolean; onToggle: () => void }) {
+/**
+ * Expand/collapse toggle. With `icon`, the icon is the resting state and the
+ * chevron fades in when the row (a `group`) is hovered.
+ */
+function RowToggle({
+  isExpanded,
+  onToggle,
+  icon,
+}: {
+  isExpanded: boolean;
+  onToggle: () => void;
+  icon?: React.ReactNode;
+}) {
   return (
     <span
       aria-hidden="true"
@@ -271,42 +365,32 @@ function Chevron({ isExpanded, onToggle }: { isExpanded: boolean; onToggle: () =
         e.stopPropagation();
         onToggle();
       }}
-      className="h-4 w-4 flex items-center justify-center shrink-0 rounded-sm text-foreground/30 hover:text-foreground/60 transition-colors duration-150"
+      className="relative h-4 w-4 flex items-center justify-center shrink-0 rounded-sm text-foreground/50 hover:text-foreground/80 transition-colors duration-150"
     >
+      {icon && (
+        <span className="absolute inset-0 flex items-center justify-center transition-opacity duration-150 group-hover:opacity-0">
+          {icon}
+        </span>
+      )}
       <ChevronRight
         size={12}
-        className={cn("transition-transform duration-150", isExpanded && "rotate-90")}
+        className={cn(
+          "transition-all duration-150",
+          isExpanded ? "rotate-90" : "rtl:rotate-180",
+          icon && "opacity-0 group-hover:opacity-100"
+        )}
       />
     </span>
   );
 }
 
-function ContainerRowTrailing({
-  count,
-  isActive,
-  isDropSuccess,
-}: {
-  count: number;
-  isActive: boolean;
-  isDropSuccess: boolean;
-}) {
-  return isDropSuccess ? (
+function DropSuccessCheck({ isDropSuccess }: { isDropSuccess: boolean }) {
+  if (!isDropSuccess) return null;
+  return (
     <Check
       size={10}
       className="text-emerald-500 dark:text-emerald-400 shrink-0 animate-[scale-in_200ms_ease-out]"
     />
-  ) : (
-    <span
-      aria-hidden="true"
-      className={cn(
-        "text-xs tabular-nums shrink-0 transition-opacity group-hover:opacity-0",
-        isActive
-          ? "text-foreground/50 dark:text-foreground/30"
-          : "text-foreground/35 dark:text-foreground/15"
-      )}
-    >
-      {count > 0 ? count : ""}
-    </span>
   );
 }
 
@@ -340,15 +424,16 @@ function SearchableMoveSubmenu({
           <>
             <div className="relative px-1.5 py-0.5">
               <Search
-                size={9}
-                className="absolute left-3.5 top-1/2 -translate-y-1/2 text-foreground/15 pointer-events-none"
+                size={12}
+                className="absolute start-3 top-1/2 -translate-y-1/2 text-foreground/45 pointer-events-none"
               />
               <input
+                dir="auto"
                 value={search}
                 onChange={(event) => onSearchChange(event.target.value)}
                 onKeyDown={(event) => event.stopPropagation()}
                 placeholder={searchPlaceholder}
-                className="input-inline w-full pl-4.5 pr-1 py-0.5 text-xs text-foreground placeholder:text-foreground/15 outline-none border-none appearance-none"
+                className="input-inline w-full ps-8 pe-1 py-1 text-xs text-foreground placeholder:text-foreground/45 outline-none border-none appearance-none"
               />
             </div>
             <DropdownMenuSeparator />
@@ -366,9 +451,54 @@ function SearchableMoveSubmenu({
   );
 }
 
+/** A folder picker's New folder row: asks for the name in place, then hands it on. */
+function NewFolderMenuFooter({ onCreate }: { onCreate: (name: string) => void }) {
+  const { t } = useTranslation();
+  const [isCreating, setIsCreating] = useState(false);
+  const [name, setName] = useState("");
+  if (!isCreating) {
+    return (
+      <DropdownMenuItem
+        onSelect={(e) => {
+          e.preventDefault();
+          setIsCreating(true);
+        }}
+        className={cn(MENU_ITEM_CLASS, "text-foreground/70")}
+      >
+        <Plus size={10} />
+        {t("notes.context.newFolder")}
+      </DropdownMenuItem>
+    );
+  }
+  return (
+    <div className="px-1">
+      <input
+        dir="auto"
+        autoFocus
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+        onKeyDown={(e) => {
+          e.stopPropagation();
+          if (e.key === "Enter" && name.trim()) {
+            onCreate(name.trim());
+            setName("");
+            setIsCreating(false);
+          }
+          if (e.key === "Escape") {
+            setIsCreating(false);
+            setName("");
+          }
+        }}
+        placeholder={t("notes.folders.folderName")}
+        className="input-inline w-full px-2 py-1.5 rounded-md bg-transparent text-xs text-foreground placeholder:text-foreground/45 outline-none border-none appearance-none"
+      />
+    </div>
+  );
+}
+
 function SpaceMenuIcon({ space }: { space: SpaceItem }) {
   if (space.kind === "private") {
-    return <Lock size={11} className="text-muted-foreground/60 shrink-0" />;
+    return <Lock size={11} className="text-muted-foreground/70 shrink-0" />;
   }
   if (space.emoji) {
     return (
@@ -377,7 +507,7 @@ function SpaceMenuIcon({ space }: { space: SpaceItem }) {
       </span>
     );
   }
-  return <Users size={11} className="text-muted-foreground/60 shrink-0" />;
+  return <Users size={11} className="text-muted-foreground/70 shrink-0" />;
 }
 
 function SpaceRow({
@@ -389,13 +519,10 @@ function SpaceRow({
   isDragOver,
   isDropSuccess,
   dropHandlers,
-  canManage,
   onActivate,
   onToggle,
   onNewFolder,
-  onMembers,
-  onRename,
-  onDelete,
+  onSettings,
   a11y,
   t,
 }: {
@@ -407,13 +534,10 @@ function SpaceRow({
   isDragOver: boolean;
   isDropSuccess: boolean;
   dropHandlers: DropHandlers;
-  canManage: boolean;
   onActivate: () => void;
   onToggle: () => void;
   onNewFolder: () => void;
-  onMembers: () => void;
-  onRename: (focus: "name" | "emoji") => void;
-  onDelete: () => void;
+  onSettings: () => void;
   a11y: RowA11yProps;
   t: TFn;
 }) {
@@ -432,11 +556,12 @@ function SpaceRow({
       onKeyDown={a11y.onKeyDown}
       onFocus={a11y.onFocus}
       onClick={onActivate}
-      title={displayName}
+      title={isPrivate ? t("notes.spaces.privateTooltip") : displayName}
       {...dropHandlers}
+      style={treeRowActionClearanceStyle()}
       className={cn(
         ROW_BASE_CLASS,
-        "h-[30px] px-2",
+        "h-7 px-2",
         isActive
           ? "bg-primary/8 dark:bg-primary/10"
           : "hover:bg-foreground/4 dark:hover:bg-white/4",
@@ -444,42 +569,46 @@ function SpaceRow({
         isDropSuccess && DROP_SUCCESS_CLASS
       )}
     >
-      <Chevron isExpanded={isExpanded} onToggle={onToggle} />
-      {isPrivate ? (
-        <span title={t("notes.spaces.privateTooltip")} className="flex shrink-0">
-          <Lock
-            size={14}
-            role="img"
-            aria-label={t("notes.spaces.privateTooltip")}
-            className={cn(
-              "transition-colors duration-150",
-              isActive ? "text-primary" : "text-foreground/35 dark:text-foreground/20"
-            )}
-          />
-        </span>
-      ) : space.emoji ? (
-        <span className="text-[13px] leading-none shrink-0" aria-hidden="true">
-          {space.emoji}
-        </span>
-      ) : (
-        <Users
-          size={14}
-          className={cn(
-            "shrink-0 transition-colors duration-150",
-            isDragOver || isActive ? "text-primary" : "text-foreground/35 dark:text-foreground/20"
-          )}
-        />
-      )}
+      <RowToggle
+        isExpanded={isExpanded}
+        onToggle={onToggle}
+        icon={
+          isPrivate ? (
+            <Lock
+              size={14}
+              className={cn(
+                "transition-colors duration-150",
+                isActive ? "text-primary" : "text-foreground/55 dark:text-foreground/45"
+              )}
+            />
+          ) : space.emoji ? (
+            <span className="text-[12px] leading-none" aria-hidden="true">
+              {space.emoji}
+            </span>
+          ) : (
+            <Users
+              size={14}
+              className={cn(
+                "transition-colors duration-150",
+                isDragOver || isActive
+                  ? "text-primary"
+                  : "text-foreground/55 dark:text-foreground/45"
+              )}
+            />
+          )
+        }
+      />
       <span
+        dir="auto"
         className={cn(
-          "text-xs truncate flex-1 transition-colors duration-150",
-          isDragOver || isActive ? "text-foreground font-medium" : "text-foreground/70"
+          "text-[13px] truncate flex-1 transition-colors duration-150",
+          isDragOver || isActive ? "text-foreground font-medium" : "text-foreground/85"
         )}
       >
         {displayName}
       </span>
-      <ContainerRowTrailing count={count} isActive={isActive} isDropSuccess={isDropSuccess} />
-      <span className="absolute right-1.5 flex items-center gap-px">
+      <DropSuccessCheck isDropSuccess={isDropSuccess} />
+      <span className="absolute end-1.5 flex items-center gap-px">
         <Button
           variant="ghost"
           size="icon"
@@ -506,60 +635,16 @@ function SpaceRow({
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" sideOffset={4} className="min-w-36">
-              {space.cloud_space_id && (
-                <DropdownMenuItem
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onMembers();
-                  }}
-                  className={MENU_ITEM_CLASS}
-                >
-                  <Users size={11} className="text-muted-foreground/60" />
-                  {t("notes.spaces.teamsMembers.menu")}
-                </DropdownMenuItem>
-              )}
-              {canManage && (
-                <>
-                  <DropdownMenuItem
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onRename("name");
-                    }}
-                    className={MENU_ITEM_CLASS}
-                  >
-                    <Pencil size={11} className="text-muted-foreground/60" />
-                    {t("notes.spaces.rename")}
-                  </DropdownMenuItem>
-                  <DropdownMenuItem
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onRename("emoji");
-                    }}
-                    className={MENU_ITEM_CLASS}
-                  >
-                    <Smile size={11} className="text-muted-foreground/60" />
-                    {t("notes.spaces.changeEmoji")}
-                  </DropdownMenuItem>
-                </>
-              )}
-              {canManage && (
-                <>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onDelete();
-                    }}
-                    className={cn(
-                      MENU_ITEM_CLASS,
-                      "text-destructive focus:text-destructive focus:bg-destructive/10"
-                    )}
-                  >
-                    <Trash2 size={11} />
-                    {t("notes.spaces.deleteSpace")}
-                  </DropdownMenuItem>
-                </>
-              )}
+              <DropdownMenuItem
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSettings();
+                }}
+                className={MENU_ITEM_CLASS}
+              >
+                <Settings size={11} className="text-muted-foreground/70" />
+                {t("notes.spaces.settings")}
+              </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
         )}
@@ -571,7 +656,10 @@ function SpaceRow({
 function FolderRow({
   folder,
   level,
+  indentClassName,
+  folders,
   spaces,
+  currentSpaceId,
   isExpanded,
   isActive,
   count,
@@ -583,15 +671,22 @@ function FolderRow({
   canManageDestructive,
   onActivate,
   onToggle,
+  onNewNote,
+  onNewSubfolder,
   onRename,
+  onMoveToFolder,
   onMoveToSpace,
   onDelete,
   a11y,
   t,
 }: {
   folder: FolderItem;
-  level: 1 | 2;
+  level: TreeLevel;
+  indentClassName: string;
+  folders: FolderItem[];
   spaces: SpaceItem[];
+  /** The space the menu marks as the folder's own: the Private section's, for its folders. */
+  currentSpaceId: number;
   isExpanded: boolean;
   isActive: boolean;
   count: number;
@@ -603,14 +698,34 @@ function FolderRow({
   canManageDestructive: boolean;
   onActivate: () => void;
   onToggle: () => void;
+  onNewNote: () => void;
+  onNewSubfolder: () => void;
   onRename: () => void;
+  onMoveToFolder: (parentFolderId: number | null) => void;
   onMoveToSpace: (space: SpaceItem) => void;
   onDelete: () => void;
   a11y: RowA11yProps;
   t: TFn;
 }) {
   const [spaceSearch, setSpaceSearch] = useState("");
+  const [folderSearch, setFolderSearch] = useState("");
+  // The new subfolder's input mounts once the menu has closed, so the menu's
+  // focus handling can't take focus back from it.
+  const newSubfolderPicked = useRef(false);
+  const displayName = defaultFolderDisplayName(folder, t);
+  const isSubfolder = folder.parent_folder_id != null;
   const canMoveToSpace = canManageDestructive && !folder.is_default && spaces.length > 1;
+  // A subfolder keeps its current parent listed, as the disabled current row.
+  const parentOptions = useMemo(
+    () =>
+      folders.filter(
+        (f) => f.space_id === folder.space_id && f.id !== folder.id && f.parent_folder_id == null
+      ),
+    [folder, folders]
+  );
+  const canMoveToFolder =
+    !folders.some((f) => f.parent_folder_id === folder.id) &&
+    (isSubfolder || parentOptions.length > 0);
   const filteredSpaces = useMemo(
     () =>
       spaceSearch
@@ -620,6 +735,13 @@ function FolderRow({
         : spaces,
     [spaces, spaceSearch, t]
   );
+  const filteredParents = useMemo(
+    () =>
+      folderSearch
+        ? parentOptions.filter((f) => folderMatchesQuery(f, t, folderSearch))
+        : parentOptions,
+    [parentOptions, folderSearch, t]
+  );
 
   return (
     <div
@@ -628,19 +750,20 @@ function FolderRow({
       aria-expanded={isExpanded}
       aria-selected={isActive}
       aria-label={
-        count > 0 ? `${folder.name}, ${t("notes.spaces.noteCount", { count })}` : folder.name
+        count > 0 ? `${displayName}, ${t("notes.spaces.noteCount", { count })}` : displayName
       }
       tabIndex={a11y.tabIndex}
       ref={a11y.rowRef}
       onKeyDown={a11y.onKeyDown}
       onFocus={a11y.onFocus}
       onClick={onActivate}
-      title={folder.name}
+      title={displayName}
       {...dropHandlers}
+      style={treeRowActionClearanceStyle()}
       className={cn(
         ROW_BASE_CLASS,
-        "h-7 pr-2",
-        level === 1 ? "pl-2" : "pl-[14px]",
+        "h-7 pe-2",
+        indentClassName,
         isActive
           ? "bg-primary/8 dark:bg-primary/10"
           : "hover:bg-foreground/4 dark:hover:bg-white/4",
@@ -648,56 +771,101 @@ function FolderRow({
         isDropSuccess && DROP_SUCCESS_CLASS
       )}
     >
-      <Chevron isExpanded={isExpanded} onToggle={onToggle} />
-      <Folder
-        size={14}
-        className={cn(
-          "shrink-0 transition-colors duration-150",
-          isDragOver || isActive
-            ? "text-primary"
-            : "text-foreground/35 dark:text-foreground/20 group-hover:text-foreground/50 dark:group-hover:text-foreground/35"
-        )}
+      <RowToggle
+        isExpanded={isExpanded}
+        onToggle={onToggle}
+        icon={
+          <Folder
+            size={14}
+            className={cn(
+              "transition-colors duration-150",
+              isDragOver || isActive ? "text-primary" : "text-foreground/55 dark:text-foreground/45"
+            )}
+          />
+        }
       />
       <span
+        dir="auto"
         className={cn(
-          "text-xs truncate flex-1 transition-colors duration-150",
+          "text-[13px] truncate flex-1 transition-colors duration-150",
           isDragOver || isActive
             ? "text-foreground font-medium"
-            : "text-foreground/50 group-hover:text-foreground/70"
+            : "text-foreground/85 group-hover:text-foreground"
         )}
       >
-        {folder.name}
+        {displayName}
       </span>
-      <ContainerRowTrailing count={count} isActive={isActive} isDropSuccess={isDropSuccess} />
-      {(!folder.is_default || noteFilesEnabled) && (
-        <DropdownMenu onOpenChange={(open) => !open && setSpaceSearch("")}>
+      <DropSuccessCheck isDropSuccess={isDropSuccess} />
+      <span className="absolute end-1.5 flex items-center gap-px">
+        <Button
+          variant="ghost"
+          size="icon"
+          aria-label={t("notes.list.newNote")}
+          onClick={(e) => {
+            e.stopPropagation();
+            onNewNote();
+          }}
+          className={KEBAB_BUTTON_CLASS}
+        >
+          <Plus size={12} />
+        </Button>
+        <DropdownMenu
+          onOpenChange={(open) => {
+            if (!open) {
+              setSpaceSearch("");
+              setFolderSearch("");
+            }
+          }}
+        >
           <DropdownMenuTrigger asChild>
             <Button
               variant="ghost"
               size="icon"
               aria-label={t("common.actions")}
               onClick={(e) => e.stopPropagation()}
-              className={KEBAB_TRIGGER_CLASS}
+              className={KEBAB_BUTTON_CLASS}
             >
               <MoreHorizontal size={12} />
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" sideOffset={4} className="min-w-32">
+          <DropdownMenuContent
+            align="end"
+            sideOffset={4}
+            className="min-w-32"
+            onCloseAutoFocus={(event) => {
+              if (!newSubfolderPicked.current) return;
+              newSubfolderPicked.current = false;
+              event.preventDefault();
+              onNewSubfolder();
+            }}
+          >
+            {!isSubfolder && (
+              <DropdownMenuItem
+                onClick={(e) => {
+                  e.stopPropagation();
+                  newSubfolderPicked.current = true;
+                }}
+                className={MENU_ITEM_CLASS}
+              >
+                <Plus size={11} className="text-muted-foreground/70" />
+                {t("notes.context.newSubfolder")}
+              </DropdownMenuItem>
+            )}
             {noteFilesEnabled && (
               <DropdownMenuItem
                 onClick={(e) => {
                   e.stopPropagation();
-                  window.electronAPI?.showFolderInExplorer?.(folder.name);
+                  window.electronAPI?.showFolderInExplorer?.(folder.id);
                 }}
                 className={MENU_ITEM_CLASS}
               >
-                <ExternalLink size={11} className="text-muted-foreground/60" />
+                <ExternalLink size={11} className="text-muted-foreground/70" />
                 {t("notes.context.showInFileManager", { manager: fileManagerName })}
               </DropdownMenuItem>
             )}
             {!folder.is_default && (
               <>
-                {noteFilesEnabled && <DropdownMenuSeparator />}
+                {(!isSubfolder || noteFilesEnabled) && <DropdownMenuSeparator />}
                 <DropdownMenuItem
                   onClick={(e) => {
                     e.stopPropagation();
@@ -705,12 +873,58 @@ function FolderRow({
                   }}
                   className={MENU_ITEM_CLASS}
                 >
-                  <Pencil size={11} className="text-muted-foreground/60" />
+                  <Pencil size={11} className="text-muted-foreground/70" />
                   {t("notes.context.rename")}
                 </DropdownMenuItem>
+                {canMoveToFolder && (
+                  <SearchableMoveSubmenu
+                    icon={<FolderOpen size={11} className="text-muted-foreground/70" />}
+                    label={t("notes.context.moveToFolder")}
+                    itemCount={parentOptions.length + (isSubfolder ? 1 : 0)}
+                    search={folderSearch}
+                    onSearchChange={setFolderSearch}
+                    searchPlaceholder={t("notes.context.searchFolders")}
+                  >
+                    {isSubfolder && (
+                      <DropdownMenuItem
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onMoveToFolder(null);
+                        }}
+                        className={MENU_ITEM_CLASS}
+                      >
+                        <span className="truncate flex-1">{t("notes.folders.topLevel")}</span>
+                      </DropdownMenuItem>
+                    )}
+                    {filteredParents.map((parent) => {
+                      const isCurrent = parent.id === folder.parent_folder_id;
+                      return (
+                        <DropdownMenuItem
+                          key={parent.id}
+                          disabled={isCurrent}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onMoveToFolder(parent.id);
+                          }}
+                          className={MENU_ITEM_CLASS}
+                        >
+                          <span dir="auto" className="truncate flex-1">
+                            {defaultFolderDisplayName(parent, t)}
+                          </span>
+                          {isCurrent && <Check size={9} className="text-primary shrink-0" />}
+                        </DropdownMenuItem>
+                      );
+                    })}
+                    {folderSearch && !isSubfolder && filteredParents.length === 0 && (
+                      <p className="text-xs text-foreground/50 text-center py-1.5">
+                        {t("notes.context.noResults")}
+                      </p>
+                    )}
+                  </SearchableMoveSubmenu>
+                )}
                 {canMoveToSpace && (
                   <SearchableMoveSubmenu
-                    icon={<Users size={11} className="text-muted-foreground/60" />}
+                    icon={<Users size={11} className="text-muted-foreground/70" />}
                     label={t("notes.spaces.moveToSpace")}
                     itemCount={spaces.length}
                     search={spaceSearch}
@@ -718,7 +932,7 @@ function FolderRow({
                     searchPlaceholder={t("notes.spaces.searchSpaces")}
                   >
                     {filteredSpaces.map((space) => {
-                      const isCurrent = space.id === folder.space_id;
+                      const isCurrent = space.id === currentSpaceId;
                       return (
                         <DropdownMenuItem
                           key={space.id}
@@ -730,13 +944,15 @@ function FolderRow({
                           className={MENU_ITEM_CLASS}
                         >
                           <SpaceMenuIcon space={space} />
-                          <span className="truncate flex-1">{spaceDisplayName(space, t)}</span>
+                          <span dir="auto" className="truncate flex-1">
+                            {spaceDisplayName(space, t)}
+                          </span>
                           {isCurrent && <Check size={9} className="text-primary shrink-0" />}
                         </DropdownMenuItem>
                       );
                     })}
                     {spaceSearch && filteredSpaces.length === 0 && (
-                      <p className="text-xs text-foreground/20 text-center py-1.5">
+                      <p className="text-xs text-foreground/50 text-center py-1.5">
                         {t("notes.spaces.noSpacesFound")}
                       </p>
                     )}
@@ -764,7 +980,7 @@ function FolderRow({
             )}
           </DropdownMenuContent>
         </DropdownMenu>
-      )}
+      </span>
     </div>
   );
 }
@@ -777,6 +993,22 @@ interface MoveOption {
   isCurrent: boolean;
 }
 
+// A folder row and every folder it stands for (one, except in the Private section).
+type FolderRowGroup = PrivateFolderGroup<FolderItem>;
+
+// What a folder move answers: to another space, or under another folder.
+type FolderMoveResult = {
+  success: boolean;
+  error?: string;
+  code?: MoveRefusalCode;
+} & FolderNameClash;
+
+// A folder row's name: "Parent / Child" for a subfolder row.
+function folderRowLabel(row: FolderRowGroup, t: TFn): string {
+  const name = defaultFolderDisplayName(row.folder, t);
+  return row.parent ? joinFolderPath(defaultFolderDisplayName(row.parent.folder, t), name) : name;
+}
+
 function NoteLeaf({
   note,
   level,
@@ -785,21 +1017,24 @@ function NoteLeaf({
   isDragging,
   dragHandlers,
   spaces,
-  folders,
+  folderRows,
+  otherWorkspaces,
   noteFilesEnabled,
   fileManagerName,
   canDelete,
   canMove,
   onOpen,
   onMove,
+  onMoveToWorkspace,
+  onCopyToPrivate,
   onCreateFolderAndMove,
   onDelete,
   a11y,
   t,
 }: {
   note: NoteItem;
-  level: 1 | 2 | 3;
-  indentClassName?: string;
+  level: TreeLevel;
+  indentClassName: string;
   isActive: boolean;
   isDragging: boolean;
   dragHandlers: {
@@ -808,21 +1043,25 @@ function NoteLeaf({
     onDragEnd: () => void;
   };
   spaces: SpaceItem[];
-  folders: FolderItem[];
+  /** The folder rows of each space in `spaces`, by space id. */
+  folderRows: Map<number, FolderRowGroup[]>;
+  /** For a private note: the other workspaces whose Private it can move to. */
+  otherWorkspaces: Workspace[];
   noteFilesEnabled: boolean;
   fileManagerName: string;
   canDelete: boolean;
   canMove: boolean;
   onOpen: () => void;
   onMove: (target: NoteMoveTarget) => void;
+  onMoveToWorkspace: (workspace: Workspace) => void;
+  /** For a team note: copies it to the active workspace's Private. */
+  onCopyToPrivate?: () => void;
   onCreateFolderAndMove: (noteId: number, folderName: string) => void;
   onDelete: (id: number) => void;
   a11y: RowA11yProps;
   t: TFn;
 }) {
   const [moveSearch, setMoveSearch] = useState("");
-  const [newFolderName, setNewFolderName] = useState("");
-  const [isCreating, setIsCreating] = useState(false);
 
   const multiSpace = spaces.length > 1;
 
@@ -838,18 +1077,19 @@ function NoteLeaf({
           isCurrent: note.folder_id == null && note.space_id === space.id,
         });
       }
-      for (const folder of folders.filter((f) => f.space_id === space.id)) {
+      for (const row of folderRows.get(space.id) ?? []) {
+        const { folder, members } = row;
         options.push({
           key: folderContainerKey(folder.id),
-          label: folder.name,
+          label: folderRowLabel(row, t),
           space,
-          target: { spaceId: space.id, folderId: folder.id },
-          isCurrent: note.folder_id === folder.id,
+          target: { spaceId: folder.space_id, folderId: folder.id },
+          isCurrent: members.some((member) => member.id === note.folder_id),
         });
       }
     }
     return options;
-  }, [spaces, folders, note.folder_id, note.space_id, t]);
+  }, [spaces, folderRows, note.folder_id, note.space_id, t]);
 
   const filteredOptions = useMemo(() => {
     if (!moveSearch) return moveOptions;
@@ -871,12 +1111,17 @@ function NoteLeaf({
       }}
       className={MENU_ITEM_CLASS}
     >
-      <span className="truncate flex-1">{label}</span>
+      <span dir="auto" className="truncate flex-1">
+        {label}
+      </span>
       {option.isCurrent && <Check size={9} className="text-primary shrink-0" />}
     </DropdownMenuItem>
   );
 
   const title = note.title || t("notes.list.untitled");
+  const workspaceMoves = canMove ? otherWorkspaces : [];
+  const hasTransfers = canMove || !!onCopyToPrivate;
+  const hasActions = noteFilesEnabled || hasTransfers || canDelete;
 
   return (
     <div
@@ -890,10 +1135,11 @@ function NoteLeaf({
       onClick={onOpen}
       title={title}
       {...(canMove ? dragHandlers : {})}
+      style={hasActions ? treeRowActionClearanceStyle(1) : undefined}
       className={cn(
         ROW_BASE_CLASS,
-        "h-7 pr-2",
-        indentClassName ?? (level === 3 ? "pl-10" : "pl-[14px]"),
+        "h-7 pe-2",
+        indentClassName,
         isActive
           ? "bg-primary/8 dark:bg-primary/10"
           : "hover:bg-foreground/4 dark:hover:bg-white/4",
@@ -901,20 +1147,21 @@ function NoteLeaf({
       )}
     >
       <FileText
-        size={13}
+        size={14}
         className={cn(
           "shrink-0 transition-colors duration-150",
           isActive
             ? "text-primary"
-            : "text-foreground/30 dark:text-foreground/20 group-hover:text-foreground/45 dark:group-hover:text-foreground/30"
+            : "text-foreground/50 dark:text-foreground/45 group-hover:text-foreground/70 dark:group-hover:text-foreground/55"
         )}
       />
       <span
+        dir="auto"
         className={cn(
-          "text-xs truncate flex-1 transition-colors duration-150",
+          "text-[13px] truncate flex-1 transition-colors duration-150",
           isActive
             ? "text-foreground font-medium"
-            : "text-foreground/60 group-hover:text-foreground/80"
+            : "text-foreground/85 group-hover:text-foreground"
         )}
       >
         {title}
@@ -924,23 +1171,13 @@ function NoteLeaf({
           size={11}
           role="img"
           aria-label={t("notes.list.shared")}
-          className="text-foreground/40 shrink-0 transition-opacity group-hover:opacity-0"
+          className="text-foreground/45 shrink-0 transition-opacity group-hover:opacity-0"
         />
       )}
-      <span
-        aria-hidden="true"
-        className="text-[10px] tabular-nums shrink-0 text-foreground/35 dark:text-foreground/15 transition-opacity group-hover:opacity-0"
-      >
-        {formatRelativeTime(note.updated_at, t)}
-      </span>
-      {(noteFilesEnabled || canMove || canDelete) && (
+      {hasActions && (
         <DropdownMenu
           onOpenChange={(open) => {
-            if (!open) {
-              setMoveSearch("");
-              setIsCreating(false);
-              setNewFolderName("");
-            }
+            if (!open) setMoveSearch("");
           }}
         >
           <DropdownMenuTrigger asChild>
@@ -964,55 +1201,22 @@ function NoteLeaf({
                   }}
                   className={MENU_ITEM_CLASS}
                 >
-                  <ExternalLink size={11} className="text-muted-foreground/60" />
+                  <ExternalLink size={11} className="text-muted-foreground/70" />
                   {t("notes.context.showInFileManager", { manager: fileManagerName })}
                 </DropdownMenuItem>
-                {(canMove || canDelete) && <DropdownMenuSeparator />}
+                {(hasTransfers || canDelete) && <DropdownMenuSeparator />}
               </>
             )}
             {canMove && (
               <SearchableMoveSubmenu
-                icon={<FolderOpen size={11} className="text-muted-foreground/60" />}
+                icon={<FolderOpen size={11} className="text-muted-foreground/70" />}
                 label={multiSpace ? t("notes.spaces.moveTo") : t("notes.context.moveToFolder")}
                 itemCount={moveOptions.length}
                 search={moveSearch}
                 onSearchChange={setMoveSearch}
                 searchPlaceholder={t("notes.context.searchFolders")}
                 footer={
-                  isCreating ? (
-                    <div className="px-1">
-                      <input
-                        autoFocus
-                        value={newFolderName}
-                        onChange={(e) => setNewFolderName(e.target.value)}
-                        onKeyDown={(e) => {
-                          e.stopPropagation();
-                          if (e.key === "Enter" && newFolderName.trim()) {
-                            onCreateFolderAndMove(note.id, newFolderName.trim());
-                            setNewFolderName("");
-                            setIsCreating(false);
-                          }
-                          if (e.key === "Escape") {
-                            setIsCreating(false);
-                            setNewFolderName("");
-                          }
-                        }}
-                        placeholder={t("notes.folders.folderName")}
-                        className="input-inline w-full px-2 py-1.5 rounded-md bg-transparent text-xs text-foreground placeholder:text-foreground/20 outline-none border-none appearance-none"
-                      />
-                    </div>
-                  ) : (
-                    <DropdownMenuItem
-                      onSelect={(e) => {
-                        e.preventDefault();
-                        setIsCreating(true);
-                      }}
-                      className={cn(MENU_ITEM_CLASS, "text-foreground/40")}
-                    >
-                      <Plus size={10} />
-                      {t("notes.context.newFolder")}
-                    </DropdownMenuItem>
-                  )
+                  <NewFolderMenuFooter onCreate={(name) => onCreateFolderAndMove(note.id, name)} />
                 }
               >
                 {moveSearch ? (
@@ -1026,7 +1230,7 @@ function NoteLeaf({
                       )
                     )}
                     {filteredOptions.length === 0 && (
-                      <p className="text-xs text-foreground/20 text-center py-1.5">
+                      <p className="text-xs text-foreground/50 text-center py-1.5">
                         {t("notes.context.noResults")}
                       </p>
                     )}
@@ -1041,7 +1245,9 @@ function NoteLeaf({
                       <DropdownMenuSub key={space.id}>
                         <DropdownMenuSubTrigger className={SUB_TRIGGER_CLASS}>
                           <SpaceMenuIcon space={space} />
-                          <span className="truncate flex-1">{spaceDisplayName(space, t)}</span>
+                          <span dir="auto" className="truncate flex-1">
+                            {spaceDisplayName(space, t)}
+                          </span>
                         </DropdownMenuSubTrigger>
                         <DropdownMenuSubContent
                           sideOffset={4}
@@ -1064,9 +1270,36 @@ function NoteLeaf({
                 )}
               </SearchableMoveSubmenu>
             )}
+            {workspaceMoves.map((workspace) => (
+              <DropdownMenuItem
+                key={workspace.id}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onMoveToWorkspace(workspace);
+                }}
+                className={MENU_ITEM_CLASS}
+              >
+                <Lock size={11} className="text-muted-foreground/70" />
+                <span dir="auto" className="truncate flex-1">
+                  {t("notes.spaces.moveToWorkspacePrivate", { workspace: workspace.name })}
+                </span>
+              </DropdownMenuItem>
+            ))}
+            {onCopyToPrivate && (
+              <DropdownMenuItem
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onCopyToPrivate();
+                }}
+                className={MENU_ITEM_CLASS}
+              >
+                <Copy size={11} className="text-muted-foreground/70" />
+                {t("notes.spaces.copyToPrivate")}
+              </DropdownMenuItem>
+            )}
             {canDelete && (
               <>
-                {canMove && <DropdownMenuSeparator />}
+                {hasTransfers && <DropdownMenuSeparator />}
                 <DropdownMenuItem
                   onClick={(e) => {
                     e.stopPropagation();
@@ -1089,11 +1322,391 @@ function NoteLeaf({
   );
 }
 
+function DeviceNoteRow({
+  level,
+  label,
+  icon,
+  isActive,
+  isExpanded,
+  ariaLabel,
+  menuLabel,
+  indentClassName,
+  onActivate,
+  onMove,
+}: {
+  level: 1 | 2;
+  label: string;
+  icon: React.ReactNode;
+  isActive: boolean;
+  isExpanded?: boolean;
+  ariaLabel?: string;
+  menuLabel: string;
+  indentClassName: string;
+  onActivate: () => void;
+  onMove: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div
+      role="treeitem"
+      aria-level={level}
+      aria-expanded={isExpanded}
+      aria-selected={isActive}
+      aria-label={ariaLabel}
+      tabIndex={0}
+      title={label}
+      onClick={onActivate}
+      onKeyDown={(e) => {
+        if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
+        e.preventDefault();
+        onActivate();
+      }}
+      style={treeRowActionClearanceStyle(1)}
+      className={cn(
+        ROW_BASE_CLASS,
+        "h-7 pe-2",
+        indentClassName,
+        isActive ? "bg-primary/8 dark:bg-primary/10" : "hover:bg-foreground/4 dark:hover:bg-white/4"
+      )}
+    >
+      {icon}
+      <span
+        dir="auto"
+        className={cn(
+          "text-[13px] truncate flex-1 transition-colors duration-150",
+          isActive
+            ? "text-foreground font-medium"
+            : "text-foreground/85 group-hover:text-foreground"
+        )}
+      >
+        {label}
+      </span>
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button
+            variant="ghost"
+            size="icon"
+            aria-label={t("common.actions")}
+            onClick={(e) => e.stopPropagation()}
+            className={KEBAB_TRIGGER_CLASS}
+          >
+            <MoreHorizontal size={12} />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" sideOffset={4} className="min-w-40">
+          <DropdownMenuItem
+            onClick={(e) => {
+              e.stopPropagation();
+              onMove();
+            }}
+            className={MENU_ITEM_CLASS}
+          >
+            <Lock size={11} className="text-muted-foreground/70" />
+            {menuLabel}
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </div>
+  );
+}
+
+/** The section's menu: every listed note into the on-screen Private, by folder or into one. */
+function MoveAllDeviceNotesMenu({
+  folderRows,
+  onMoveAll,
+  onMoveAllTo,
+  onCreateFolderAndMoveAll,
+}: {
+  folderRows: FolderRowGroup[];
+  onMoveAll: () => void;
+  onMoveAllTo: (folderId: number) => void;
+  /** Absent while the on-screen Private has no row to make a folder in. */
+  onCreateFolderAndMoveAll?: (name: string) => void;
+}) {
+  const { t } = useTranslation();
+  const [search, setSearch] = useState("");
+  const options = folderRows.map((row) => ({
+    id: row.folder.id,
+    label: folderRowLabel(row, t),
+  }));
+  const query = search.toLowerCase();
+  const shown = query
+    ? options.filter((option) => option.label.toLowerCase().includes(query))
+    : options;
+
+  return (
+    <DropdownMenu
+      onOpenChange={(open) => {
+        if (!open) setSearch("");
+      }}
+    >
+      <DropdownMenuTrigger asChild>
+        <Button
+          variant="ghost"
+          size="icon"
+          aria-label={t("common.actions")}
+          className={cn(
+            HOVER_REVEAL_BUTTON_CLASS,
+            "group-hover/section:opacity-100 data-[state=open]:opacity-100"
+          )}
+        >
+          <MoreHorizontal size={11} />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" sideOffset={4} className="min-w-44">
+        <DropdownMenuItem onClick={onMoveAll} className={MENU_ITEM_CLASS}>
+          <Lock size={11} className="text-muted-foreground/70" />
+          {t("notes.deviceNotes.moveAll")}
+        </DropdownMenuItem>
+        <SearchableMoveSubmenu
+          icon={<FolderOpen size={11} className="text-muted-foreground/70" />}
+          label={t("notes.deviceNotes.moveAllTo")}
+          itemCount={options.length}
+          search={search}
+          onSearchChange={setSearch}
+          searchPlaceholder={t("notes.context.searchFolders")}
+          footer={
+            onCreateFolderAndMoveAll && <NewFolderMenuFooter onCreate={onCreateFolderAndMoveAll} />
+          }
+        >
+          {shown.map((option) => (
+            <DropdownMenuItem
+              key={option.id}
+              onClick={() => onMoveAllTo(option.id)}
+              className={MENU_ITEM_CLASS}
+            >
+              <span dir="auto" className="truncate flex-1">
+                {option.label}
+              </span>
+            </DropdownMenuItem>
+          ))}
+          {query && shown.length === 0 && (
+            <p className="text-xs text-foreground/50 text-center py-1.5">
+              {t("notes.context.noResults")}
+            </p>
+          )}
+        </SearchableMoveSubmenu>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+/**
+ * Notes no account owns on a device other accounts have used: view-only until moved into the
+ * on-screen Private (`workspaceId` is its workspace; `folderRows` its folders, which "Move all
+ * to" offers, and `privateSpaceId` where a new one goes). Kept out of the tree's arrow-key rows.
+ */
+function DeviceNotesSection({
+  workspaceId,
+  folderRows,
+  privateSpaceId,
+}: {
+  workspaceId: string | null;
+  folderRows: FolderRowGroup[];
+  privateSpaceId: number | null;
+}) {
+  const { t } = useTranslation();
+  const { toast } = useToast();
+  const folders = useDeviceNotesStore((s) => s.folders);
+  const notes = useDeviceNotesStore((s) => s.notes);
+  const viewNoteId = useDeviceNotesStore((s) => s.viewNoteId);
+  const [expandedFolderIds, setExpandedFolderIds] = useState<ReadonlySet<number>>(new Set());
+  const [openMoreFolderId, setOpenMoreFolderId] = useState<number | null>(null);
+
+  if (folders.length === 0 && notes.length === 0) return null;
+
+  // A note whose folder isn't listed (deleted since) sits at the root.
+  const folderIds = new Set(folders.map((folder) => folder.id));
+  const rootNotes = notes.filter(
+    (note) => note.folder_id == null || !folderIds.has(note.folder_id)
+  );
+  const viewedNote = notes.find((note) => note.id === viewNoteId) ?? null;
+
+  const move = async (request: DeviceNotesMoveRequest) => {
+    const single = request.folderId == null && request.noteIds?.length === 1;
+    const result = await useDeviceNotesStore.getState().move(request, { workspaceId });
+    if ("error" in result) {
+      toast({
+        title: t(single ? "notes.deviceNotes.moveFailed" : "notes.deviceNotes.moveFolderFailed"),
+        variant: "destructive",
+      });
+      return;
+    }
+    // Nothing moved: another window moved them first, and the refreshed list no longer shows them.
+    if (result.moved.length === 0) return;
+    toast({
+      title: single
+        ? t("notes.deviceNotes.moved")
+        : t("notes.deviceNotes.movedCount", { count: result.moved.length }),
+    });
+  };
+
+  // Every listed note, those behind "N more" included; main moves only those still unowned.
+  const moveAll = (targetFolderId?: number) => {
+    const noteIds = notes.map((note) => note.id);
+    void move(targetFolderId == null ? { noteIds } : { noteIds, targetFolderId });
+  };
+
+  const createFolderAndMoveAll = async (spaceId: number, name: string) => {
+    const created = await createFolder(name, spaceId);
+    if (created.success && created.folder) {
+      moveAll(created.folder.id);
+    } else if (created.error) {
+      toast({
+        title: t("notes.folders.couldNotCreate"),
+        description: t(localMutationErrorKey(created.error)),
+        variant: "destructive",
+      });
+    }
+  };
+
+  const toggleFolder = (id: number) =>
+    setExpandedFolderIds((previous) => {
+      const next = new Set(previous);
+      if (!next.delete(id)) next.add(id);
+      return next;
+    });
+
+  // The "N more" row is outside the tree's roving focus, like the section's other rows.
+  const moreRowA11y = (folderId: number): RowA11yProps => ({
+    tabIndex: 0,
+    rowRef: () => {},
+    onFocus: () => {},
+    onKeyDown: (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      e.preventDefault();
+      setOpenMoreFolderId(folderId);
+    },
+  });
+
+  const renderNote = (note: DeviceNoteSummary, level: 1 | 2) => (
+    <DeviceNoteRow
+      key={note.id}
+      level={level}
+      label={note.title || t("notes.list.untitled")}
+      icon={
+        <FileText
+          size={14}
+          className={cn(
+            "shrink-0 transition-colors duration-150",
+            note.id === viewNoteId ? "text-primary" : "text-foreground/50 dark:text-foreground/45"
+          )}
+        />
+      }
+      isActive={note.id === viewNoteId}
+      menuLabel={t("notes.deviceNotes.moveNote")}
+      indentClassName={level === 1 ? "ps-[30px]" : "ps-8"}
+      onActivate={() => useDeviceNotesStore.getState().openView(note.id)}
+      onMove={() => void move({ noteIds: [note.id] })}
+    />
+  );
+
+  const renderFolder = (folder: DeviceNoteFolder) => {
+    const isExpanded = expandedFolderIds.has(folder.id);
+    const name = defaultFolderDisplayName(folder, t);
+    const folderNotes = notes.filter((note) => note.folder_id === folder.id);
+    const { notes: shownNotes, hiddenCount } = sidebarFolderNotes(
+      folderNotes,
+      viewedNote,
+      folder.id,
+      folderNotes.length
+    );
+    return (
+      <div key={folder.id} role="none">
+        <DeviceNoteRow
+          level={1}
+          label={name}
+          icon={
+            <RowToggle
+              isExpanded={isExpanded}
+              onToggle={() => toggleFolder(folder.id)}
+              icon={<Folder size={14} className="text-foreground/55 dark:text-foreground/45" />}
+            />
+          }
+          isActive={false}
+          isExpanded={isExpanded}
+          ariaLabel={`${name}, ${t("notes.spaces.noteCount", { count: folder.noteCount })}`}
+          menuLabel={t("notes.deviceNotes.moveFolder")}
+          indentClassName="ps-2"
+          onActivate={() => toggleFolder(folder.id)}
+          onMove={() => void move({ folderId: folder.id })}
+        />
+        <TreeChildren open={isExpanded}>
+          {/* Collapsed rows stay mounted for the animation, out of Tab order and screen readers. */}
+          <div className="space-y-px" inert={!isExpanded}>
+            {shownNotes.map((note) => renderNote(note, 2))}
+            {hiddenCount > 0 && (
+              <FolderNotesPopover
+                folder={folder}
+                notes={folderNotes}
+                total={folderNotes.length}
+                hiddenCount={hiddenCount}
+                activeNoteId={viewNoteId}
+                level={2}
+                indentClassName="ps-8"
+                open={openMoreFolderId === folder.id}
+                onOpenChange={(open) => setOpenMoreFolderId(open ? folder.id : null)}
+                a11y={moreRowA11y(folder.id)}
+                onPick={(note) => useDeviceNotesStore.getState().openView(note.id)}
+              />
+            )}
+          </div>
+        </TreeChildren>
+      </div>
+    );
+  };
+
+  return (
+    <div role="none" className="group/section">
+      <SectionHeader
+        label={t("notes.deviceNotes.title")}
+        className="mt-4"
+        action={
+          <div className="flex items-center gap-px">
+            <Popover>
+              <PopoverTrigger asChild>
+                {/* Always shown: it is the only place the section explains itself. */}
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  aria-label={t("notes.deviceNotes.infoLabel")}
+                  className={cn(HOVER_REVEAL_BUTTON_CLASS, "opacity-100")}
+                >
+                  <Info size={11} />
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent side="bottom" align="end" className="max-w-64 p-3">
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  {t("notes.deviceNotes.info")}
+                </p>
+              </PopoverContent>
+            </Popover>
+            <MoveAllDeviceNotesMenu
+              folderRows={folderRows}
+              onMoveAll={() => moveAll()}
+              onMoveAllTo={moveAll}
+              onCreateFolderAndMoveAll={
+                privateSpaceId == null
+                  ? undefined
+                  : (name) => void createFolderAndMoveAll(privateSpaceId, name)
+              }
+            />
+          </div>
+        }
+      />
+      <div role="group" aria-label={t("notes.deviceNotes.title")} className="space-y-px">
+        {folders.map(renderFolder)}
+        {rootNotes.map((note) => renderNote(note, 1))}
+      </div>
+    </div>
+  );
+}
+
 function SkeletonRows() {
   return (
     <div className="space-y-px" aria-hidden="true">
       {["w-3/5", "w-2/5", "w-1/2"].map((width) => (
-        <div key={width} className="flex items-center h-7 pl-[18px] pr-2">
+        <div key={width} className="flex items-center h-7 ps-[18px] pe-2">
           <div
             className={cn(
               "h-2.5 rounded-full bg-foreground/6 dark:bg-white/6 animate-pulse",
@@ -1107,47 +1720,54 @@ function SkeletonRows() {
 }
 
 export default function SpacesTree({
+  onFlushPendingSaves,
   onDeleteNote,
   onMoveNote,
   onCreateFolderAndMove,
   onNewNote,
   onShowStructureIntro,
-  onUpgrade,
-  onOpenWorkspaceBilling,
 }: SpacesTreeProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { toast, dismiss } = useToast();
   const fileManagerName = getFileManagerName();
 
-  const spaces = useSpaces();
+  const allSpaces = useSpaces();
   const folders = useFolders();
   const folderCounts = useFolderCounts();
   const spaceRootCounts = useSpaceRootCounts();
   const notesByContainer = useNotesByContainer();
+  const [openFolderId, setOpenFolderId] = useState<number | null>(null);
   const expanded = useExpandedContainers();
   const activeContext = useActiveContext();
   const activeNoteId = useActiveNoteId();
+  const activeNote = useActiveNote();
+
   const isTreeLoading = useIsTreeLoading();
-  const isSubscribed = useSyncExternalStore(subscribeIsSubscribed, readIsSubscribed);
   const { isSignedIn, user } = useAuth();
   const teamCapability = useTeamSpacesCapability(isSignedIn);
-  const { workspaces, loaded: workspacesLoaded } = useWorkspace();
+  const canCreateTeamSpace = useCanCreateTeamSpace();
+  const {
+    workspaces,
+    active: activeWorkspace,
+    loaded: workspacesLoaded,
+    defaultWorkspaceId,
+  } = useWorkspace();
+  // Other workspaces' teamspaces stay out of the tree until the user switches.
+  const spaces = useSpacesInWorkspaceScope(allSpaces);
   const noteFilesEnabled = useSettingsStore((s) => s.noteFilesEnabled);
   const shareByCloudId = useShareCache();
 
-  const [creatingFolderSpaceId, setCreatingFolderSpaceId] = useState<number | null>(null);
+  const [creatingFolder, setCreatingFolder] = useState<{
+    spaceId: number;
+    parentFolderId: number | null;
+  } | null>(null);
   const [newFolderName, setNewFolderName] = useState("");
   const [renamingFolderId, setRenamingFolderId] = useState<number | null>(null);
   const [renameValue, setRenameValue] = useState("");
-  const [renamingSpaceId, setRenamingSpaceId] = useState<number | null>(null);
-  const [renameSpaceName, setRenameSpaceName] = useState("");
-  const [renameSpaceEmoji, setRenameSpaceEmoji] = useState("");
-  const [spaceRenameFocus, setSpaceRenameFocus] = useState<"name" | "emoji">("name");
-  const emojiPickerOpenRef = useRef(false);
+  const [settingsSpaceId, setSettingsSpaceId] = useState<number | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [showCreateSpace, setShowCreateSpace] = useState(false);
   const [createSpaceWorkspaceId, setCreateSpaceWorkspaceId] = useState<string | null>(null);
-  const [membersSpaceId, setMembersSpaceId] = useState<number | null>(null);
-  const [membersOpen, setMembersOpen] = useState(false);
   const [deleteSpaceTarget, setDeleteSpaceTarget] = useState<SpaceItem | null>(null);
   const [focusedKey, setFocusedKey] = useState<string | null>(null);
   const rowRefs = useRef(new Map<string, HTMLDivElement>());
@@ -1156,35 +1776,81 @@ export default function SpacesTree({
 
   const { confirmDialog, showConfirmDialog, hideConfirmDialog } = useDialogs();
 
-  const privateSpaces = useMemo(() => spaces.filter((s) => s.kind === "private"), [spaces]);
-  const privateSpace = privateSpaces[0];
+  // One Private section stands for every Private in scope: the workspace's own
+  // and, until main binds it into the default's, the pending one. Its header,
+  // expansion and drops are the first's; folders of one name are one row.
+  const privateSpaces = useMemo(() => privateSectionSpaces(spaces), [spaces]);
+  const privateSpace: SpaceItem | undefined = privateSpaces[0];
+  const privateFolderGroups = useMemo(
+    () => privateSectionFolders(privateSpaces, folders),
+    [privateSpaces, folders]
+  );
+  const privateRootNotes = useMemo(
+    () => privateSpaces.flatMap((space) => notesByContainer[spaceContainerKey(space.id)] ?? []),
+    [privateSpaces, notesByContainer]
+  );
   const privateSectionExpanded = privateSpace
     ? expanded.has(spaceContainerKey(privateSpace.id))
     : false;
   const teamSpaces = useMemo(() => spaces.filter((s) => s.kind === "team"), [spaces]);
-  const showWorkspaceGroups = workspaces.length > 1;
-  const {
-    groups: teamSpaceGroups,
-    ungrouped: ungroupedTeamSpaces,
-    ordered: groupedTeamSpaces,
-  } = useMemo(() => groupTeamSpacesByWorkspace(workspaces, teamSpaces), [teamSpaces, workspaces]);
-  const orderedTeamSpaces = showWorkspaceGroups ? groupedTeamSpaces : teamSpaces;
-  const visibleSpaces = teamCapability ? spaces : privateSpaces;
+  // The section is one destination too: its first Private.
+  const visibleSpaces = useMemo(
+    () => spaces.filter((s) => (s.kind === "private" ? s === privateSpace : teamCapability)),
+    [spaces, privateSpace, teamCapability]
+  );
+
+  useEffect(() => {
+    const { startListening, load } = useDeviceNotesStore.getState();
+    const stopListening = startListening();
+    void load();
+    return stopListening;
+  }, []);
+
+  // The rows show the other Private's notes and those of the folders it shares
+  // by name, but open with their own keys: load those containers with them.
+  useEffect(() => {
+    if (!privateSectionExpanded) return;
+    for (const space of privateSpaces.slice(1)) {
+      setContainerExpanded(spaceContainerKey(space.id), true);
+    }
+    for (const { folder, members } of privateFolderGroups) {
+      if (!expanded.has(folderContainerKey(folder.id))) continue;
+      for (const member of members.slice(1)) {
+        setContainerExpanded(folderContainerKey(member.id), true);
+      }
+    }
+  }, [privateSectionExpanded, privateSpaces, privateFolderGroups, expanded]);
   const spacesById = useMemo(() => new Map(spaces.map((space) => [space.id, space])), [spaces]);
-  // Valid move destinations per source space (the source itself stays listed —
-  // menus render it as the disabled "current" row).
+  const folderNodes = useMemo(() => folderTree(folders), [folders]);
+  // Where a note or folder of each space can move to (spaceTransferAction). The source itself
+  // stays listed: menus render it as the disabled "current" row.
   const moveTargetsBySpace = useMemo(() => {
     const targets = new Map<number, SpaceItem[]>();
     for (const source of spaces) {
       targets.set(
         source.id,
         visibleSpaces.filter(
-          (target) => target.id === source.id || canMoveBetweenSpaces(source, target)
+          (target) =>
+            target.id === source.id ||
+            spaceTransferAction(source, target, { defaultWorkspaceId }) === "move"
         )
       );
     }
     return targets;
-  }, [spaces, visibleSpaces]);
+  }, [spaces, visibleSpaces, defaultWorkspaceId]);
+  // The folder rows each destination shows, the Private section's merged ones for its Private.
+  const folderRowsBySpace = useMemo(() => {
+    const rows = new Map<number, FolderRowGroup[]>();
+    for (const space of visibleSpaces) {
+      rows.set(
+        space.id,
+        space === privateSpace ? privateFolderGroups : spaceFolderRows(space, folders)
+      );
+    }
+    return rows;
+  }, [visibleSpaces, privateSpace, privateFolderGroups, folders]);
+  const inPrivateSection = (spaceId: number): boolean =>
+    privateSpaces.some((space) => space.id === spaceId);
 
   // Until the workspace fetch settles, grouping is unknown — showing spaces
   // flat and regrouping on arrival reads as a glitch, so skeleton instead.
@@ -1192,20 +1858,16 @@ export default function SpacesTree({
   // errors still flip `loaded`, so this can't skeleton forever.
   const workspacesPending = isSignedIn && !workspacesLoaded;
 
-  // The server 403s team creation for plain members; no-workspace users get the create funnel.
-  const canCreateTeamSpace =
-    isSignedIn &&
-    workspacesLoaded &&
-    (workspaces.length === 0 || workspaces.some((w) => canManageWorkspace(w.role)));
-
   const currentUserId = user?.id ?? null;
-  const workspaceRoleFor = (space: SpaceItem | undefined): WorkspaceRole | null =>
-    workspaces.find((w) => w.id === space?.workspace_id)?.role ?? null;
+  const workspaceFor = (space: SpaceItem | undefined): Workspace | null =>
+    workspaces.find((w) => w.id === space?.workspace_id) ?? null;
 
   // Local-only spaces (no cloud id) stay fully manageable; cloud spaces
-  // follow space/workspace roles. Cosmetic — the server enforces.
+  // follow space/workspace capabilities. Cosmetic — the server enforces.
   const canManageTeamSpace = (space: SpaceItem): boolean =>
-    !space.cloud_space_id || canManageSpace(space, workspaceRoleFor(space));
+    !space.cloud_space_id ||
+    spaceCan(space, "manage_settings") ||
+    workspaceCan(workspaceFor(space), "manage_settings");
 
   // Note-level ACL for cloud-backed personal notes shared with this user.
   // Without a cache entry (note never opened this session, offline) the
@@ -1231,11 +1893,11 @@ export default function SpacesTree({
   const canDeleteNote = (note: NoteItem): boolean => {
     if (sharedNoteBlocksDelete(sharedNotePermission(note), sharedNoteScope(note))) return false;
     const space = spacesById.get(note.space_id);
-    return canDeleteSpaceNote(note, space, currentUserId, workspaceRoleFor(space));
+    return canDeleteSpaceNote(note, space, currentUserId, workspaceFor(space));
   };
   const canChangeNoteScope = (note: NoteItem): boolean => {
     const space = spacesById.get(note.space_id);
-    return canChangeSpaceNoteScope(note, space, currentUserId, workspaceRoleFor(space));
+    return canChangeSpaceNoteScope(note, space, currentUserId, workspaceFor(space));
   };
   // Any local re-filing (same-space folder moves included): owner-only on
   // shared personal notes — a denied folder_id PATCH would fork an
@@ -1244,7 +1906,7 @@ export default function SpacesTree({
     canOrganizeSharedNote(sharedNotePermission(note), sharedNoteScope(note));
   const canManageFolderDestructive = (folder: FolderItem): boolean => {
     const space = spacesById.get(folder.space_id);
-    return canMoveOrDeleteSpaceFolder(space, workspaceRoleFor(space));
+    return canMoveOrDeleteSpaceFolder(space, workspaceFor(space));
   };
 
   // Cross-space targets require scope-change permission; same-space folder
@@ -1252,6 +1914,95 @@ export default function SpacesTree({
   const noteMoveTargets = (note: NoteItem): SpaceItem[] => {
     const targets = moveTargetsBySpace.get(note.space_id) ?? [];
     return canChangeNoteScope(note) ? targets : targets.filter((s) => s.id === note.space_id);
+  };
+
+  // The workspaces whose Private a private note can move to: every one the account is in but the
+  // note's own (the pending Private's is the default) and the active one.
+  const otherWorkspacesFor = (note: NoteItem): Workspace[] => {
+    const space = spacesById.get(note.space_id);
+    if (space?.kind !== "private") return [];
+    const ownWorkspaceId = space.workspace_id ?? defaultWorkspaceId;
+    return workspaces.filter(
+      (workspace) => workspace.id !== ownWorkspaceId && workspace.id !== activeWorkspace?.id
+    );
+  };
+
+  // What taking something from one space to another does, for spaces the store holds.
+  const transferBetween = (
+    fromSpaceId: number,
+    toSpaceId: number
+  ): { action: SpaceTransfer; from: SpaceItem; to: SpaceItem } | null => {
+    const all = getSpacesValue();
+    const from = all.find((space) => space.id === fromSpaceId);
+    const to = all.find((space) => space.id === toSpaceId);
+    if (!from || !to) return null;
+    const action = spaceTransferAction(from, to, { defaultWorkspaceId });
+    return action ? { action, from, to } : null;
+  };
+
+  // Until the default workspace is known, the Private section's pending Private may be another
+  // workspace's than the one shown, so a move between the section's two Privates could cross
+  // workspaces.
+  const crossesUnknownWorkspace = (fromSpaceId: number, toSpaceId: number): boolean =>
+    defaultWorkspaceId == null &&
+    fromSpaceId !== toSpaceId &&
+    inPrivateSection(fromSpaceId) &&
+    inPrivateSection(toSpaceId);
+
+  // Why a note can't go to a space, or null when it can: a move it may make, or a copy into
+  // Private. Menus leave out what can't happen; drops and stale menu picks show the reason.
+  const noteTransferRefusal = (note: NoteItem, toSpaceId: number): string | null => {
+    if (note.space_id === toSpaceId) return null;
+    if (crossesUnknownWorkspace(note.space_id, toSpaceId)) {
+      return t("notes.spaces.workspacesLoading");
+    }
+    const all = getSpacesValue();
+    const from = all.find((space) => space.id === note.space_id);
+    const to = all.find((space) => space.id === toSpaceId);
+    if (!from || !to) return t("notes.spaces.couldNotMoveNote");
+    const action = spaceTransferAction(from, to, { defaultWorkspaceId });
+    // A copy leaves the team's note as it is: whoever can read it may copy it.
+    if (action === "copy") return null;
+    if (action === "move") {
+      return canMoveNote(note) && canChangeNoteScope(note)
+        ? null
+        : t("notes.spaces.cantMoveTeammate");
+    }
+    if (from.kind === "team") return t("notes.spaces.cantMoveOut");
+    if (to.workspace_id == null) return t("notes.spaces.cantMoveIntoLegacy", { space: to.name });
+    if (from.workspace_id == null && defaultWorkspaceId == null) {
+      return t("notes.spaces.workspacesLoading");
+    }
+    return t("notes.spaces.couldNotMoveNote");
+  };
+
+  // A move main refused, and why (D30): a note or folder the cloud already has stays in its
+  // teamspace, and Copy to Private keeps a private copy instead.
+  const toastMoveRefusal = (
+    kind: "note" | "folder",
+    name: string,
+    fromSpaceId: number | null,
+    refusal: { code?: MoveRefusalCode; error?: string } & FolderNameClash
+  ): void => {
+    const space = getSpacesValue().find((s) => s.id === fromSpaceId);
+    if (refusal.code === "team_row_synced" && space) {
+      toast({
+        title:
+          kind === "note"
+            ? t("notes.spaces.noteAlreadyInTeam", { title: name, space: space.name })
+            : t("notes.spaces.folderAlreadyInTeam", { name, space: space.name }),
+        duration: 8000,
+      });
+      return;
+    }
+    toast({
+      title: t(kind === "note" ? "notes.spaces.couldNotMoveNote" : "notes.spaces.couldNotMove"),
+      description:
+        kind === "folder"
+          ? folderMutationErrorDescription(refusal, folders, t, { name, nested: false })
+          : t(localMutationErrorKey(refusal.error)),
+      variant: "destructive",
+    });
   };
 
   const requestDeleteNote = (note: NoteItem): void => {
@@ -1266,7 +2017,8 @@ export default function SpacesTree({
 
   const targetLabel = (target: NoteMoveTarget): string => {
     if (target.folderId != null) {
-      return folders.find((f) => f.id === target.folderId)?.name ?? "";
+      const folder = folders.find((f) => f.id === target.folderId);
+      return folder ? folderPathLabel(folder, folders, t) : "";
     }
     const space = spaces.find((s) => s.id === target.spaceId);
     return space ? spaceDisplayName(space, t) : "";
@@ -1277,55 +2029,95 @@ export default function SpacesTree({
     undoToastIdRef.current = toast({
       title: t("notes.spaces.moved", { title, target }),
       duration: 8000,
-      action: (
-        <Button
-          variant="ghost"
-          size="sm"
-          onClick={() => {
-            if (undoToastIdRef.current) dismiss(undoToastIdRef.current);
+      actions: [
+        {
+          label: t("notes.spaces.undo"),
+          onClick: () => {
             undoToastIdRef.current = null;
             onUndo();
-          }}
-          className="h-6 px-2 text-xs text-white/70 hover:text-white hover:bg-white/10"
-        >
-          {t("notes.spaces.undo")}
-        </Button>
-      ),
+          },
+        },
+      ],
     });
   };
 
-  // Every permitted cross-space move enters a team space (private→team or
-  // team→team): moving OUT of a team space is policy-blocked in
-  // canMoveBetweenSpaces, and there is only one private space.
-  const confirmCrossSpaceMove = (
+  // What a folder takes with it when it's deleted or moved: only subfolders in
+  // its own space, and DB-backed counts, since a large folder's notes are only
+  // partly loaded.
+  const folderContents = (folder: FolderItem): { subfolderCount: number; noteCount: number } => {
+    const subfolders = folderNodes.find((node) => node.folder.id === folder.id)?.subfolders ?? [];
+    return {
+      subfolderCount: subfolders.length,
+      noteCount: [folder, ...subfolders].reduce((sum, f) => sum + (folderCounts[f.id] ?? 0), 0),
+    };
+  };
+  const folderContentsLabels = (contents: {
+    subfolderCount: number;
+    noteCount: number;
+  }): { subfolders: string; notes: string } => ({
+    subfolders: t("notes.folders.subfolderCount", { count: contents.subfolderCount }),
+    notes: t("notes.spaces.noteCount", { count: contents.noteCount }),
+  });
+
+  const moveFolderDescription = (folder: FolderItem, space: string): string => {
+    if (folder.parent_folder_id != null) {
+      return t("notes.spaces.confirmMoveInSubfolder", { space });
+    }
+    const contents = folderContents(folder);
+    return contents.subfolderCount > 0
+      ? t("notes.spaces.confirmMoveInFolderSubfolders", {
+          space,
+          ...folderContentsLabels(contents),
+        })
+      : t("notes.spaces.confirmMoveInFolder", { space });
+  };
+
+  // Asks before something reaches another audience: a move into a teamspace, or a copy of a team
+  // note into Private (the team keeps its note). A move between Privates keeps ownership and
+  // asks nothing. A folder's move says what it takes along.
+  const confirmTransfer = (
+    fromSpaceId: number,
     toSpaceId: number,
-    isFolder: boolean,
+    folder: FolderItem | null,
     onConfirm: () => void
   ): void => {
-    const intoSpace = spaces.find((s) => s.id === toSpaceId);
-    if (!intoSpace) return;
+    const transfer = transferBetween(fromSpaceId, toSpaceId);
+    if (!transfer) return;
+    if (transfer.action === "copy") {
+      showConfirmDialog({
+        title: t("notes.spaces.confirmCopyTitle"),
+        description: t("notes.spaces.confirmCopy", { space: transfer.from.name }),
+        confirmText: t("common.copy"),
+        onConfirm,
+      });
+      return;
+    }
+    if (transfer.to.kind === "private") {
+      onConfirm();
+      return;
+    }
     showConfirmDialog({
-      title: t("notes.spaces.confirmMoveInTitle", { space: intoSpace.name }),
-      description: t(isFolder ? "notes.spaces.confirmMoveInFolder" : "notes.spaces.confirmMoveIn", {
-        space: intoSpace.name,
-      }),
+      title: t("notes.spaces.confirmMoveInTitle", { space: transfer.to.name }),
+      description: folder
+        ? moveFolderDescription(folder, transfer.to.name)
+        : t("notes.spaces.confirmMoveIn", { space: transfer.to.name }),
       confirmText: t("notes.spaces.moveConfirm"),
       onConfirm,
     });
   };
 
   const moveNoteSafely = async (noteId: number, target: NoteMoveTarget): Promise<boolean> => {
+    const note = getNoteFromStore(noteId);
+    let result: NoteMutationResult | null;
     try {
-      await onMoveNote(noteId, target);
-      return true;
+      result = (await onMoveNote(noteId, target)) || null;
     } catch (err: unknown) {
-      toast({
-        title: t("notes.spaces.couldNotMoveNote"),
-        description: t(localMutationErrorKey(err instanceof Error ? err.message : undefined)),
-        variant: "destructive",
-      });
-      return false;
+      result = { success: false, error: err instanceof Error ? err.message : undefined };
     }
+    if (!result || result.success !== false) return true;
+    const title = note?.title || t("notes.list.untitled");
+    toastMoveRefusal("note", title, note?.space_id ?? null, result);
+    return false;
   };
 
   // The 8s undo window outlives the tree snapshot: the restore target may
@@ -1344,6 +2136,19 @@ export default function SpacesTree({
     // Undo restores across spaces outside the normal one-way policy, but it
     // must not bypass move/scope permissions after a role or ACL change.
     const current = getNoteFromStore(noteId);
+    // Nor make a team note private while it keeps its cloud identity (D31): back out of a
+    // teamspace only while the note has no cloud copy yet. The push runs 2 s after the move, so
+    // within the Undo window this is the common case, and the toast says why.
+    if (
+      current?.cloud_id &&
+      prevSpace.kind === "private" &&
+      getSpacesValue().find((s) => s.id === current.space_id)?.kind === "team"
+    ) {
+      toastMoveRefusal("note", current.title || title, current.space_id, {
+        code: "team_row_synced",
+      });
+      return;
+    }
     if (
       current &&
       (!canMoveNote(current) || (current.space_id !== prev.spaceId && !canChangeNoteScope(current)))
@@ -1360,7 +2165,11 @@ export default function SpacesTree({
     }
   };
 
-  const commitMoveNote = async (noteId: number, target: NoteMoveTarget): Promise<void> => {
+  const commitMoveNote = async (
+    noteId: number,
+    target: NoteMoveTarget,
+    label: string = targetLabel(target)
+  ): Promise<void> => {
     const note = getNoteFromStore(noteId);
     // Defense in depth behind the menu/drag gating: shared personal notes
     // are re-filed by their owner only.
@@ -1372,147 +2181,252 @@ export default function SpacesTree({
     if (moved && prev) {
       const title = note?.title || t("notes.list.untitled");
       // Undo silently restores the previous space/folder — no confirm, no new toast.
-      showUndoToast(title, targetLabel(target), () => void undoMoveNote(noteId, title, prev));
+      showUndoToast(title, label, () => void undoMoveNote(noteId, title, prev));
     }
   };
 
-  const allowsCrossSpaceMove = (fromSpaceId: number, toSpaceId: number): boolean => {
-    const from = spacesById.get(fromSpaceId);
-    const to = spacesById.get(toSpaceId);
-    return !!from && !!to && canMoveBetweenSpaces(from, to);
+  // Copy to Private (D8): a new private note, while the team keeps its own. It goes to the active
+  // workspace's Private, or where a drop put it there.
+  const copyNoteToPrivate = async (
+    note: NoteItem,
+    target: NoteMoveTarget | null = null
+  ): Promise<void> => {
+    const api = window.electronAPI;
+    let copy: NoteItem | null = null;
+    try {
+      await onFlushPendingSaves?.(note.id);
+      const spaceId = target?.spaceId ?? (await api.getPrivateSpaceId?.()) ?? null;
+      if (spaceId != null) {
+        copy = (await api.copyNoteToSpace?.(note.id, spaceId, target?.folderId ?? null)) ?? null;
+      }
+    } catch {
+      copy = null;
+    }
+    if (!copy) {
+      toast({ title: t("notes.spaces.couldNotCopyNote"), variant: "destructive" });
+      return;
+    }
+    const copied = copy;
+    toast({
+      title: t("notes.spaces.copiedToPrivate"),
+      duration: 8000,
+      actions: [{ label: t("notes.spaces.openCopy"), onClick: () => openNote(copied) }],
+    });
   };
 
-  const requestMoveNote = (noteId: number, target: NoteMoveTarget): void => {
+  // A drop that was confirmed, or one inside a space: a copy where that's what going there means.
+  const commitTransfer = async (noteId: number, target: NoteMoveTarget): Promise<void> => {
+    const note = getNoteFromStore(noteId);
+    if (note && transferBetween(note.space_id, target.spaceId)?.action === "copy") {
+      await copyNoteToPrivate(note, target);
+      return;
+    }
+    await commitMoveNote(noteId, target);
+  };
+
+  // A move picked from a note's menu. A Private section row stands for the note's own Private.
+  const requestMoveNote = (noteId: number, picked: NoteMoveTarget): void => {
     const note = getNoteFromStore(noteId);
     if (!note || !canMoveNote(note)) return;
-    if (note.space_id !== target.spaceId) {
-      if (!allowsCrossSpaceMove(note.space_id, target.spaceId)) return;
-      if (!canChangeNoteScope(note)) return;
-      confirmCrossSpaceMove(target.spaceId, false, () => void commitMoveNote(noteId, target));
-    } else {
-      void commitMoveNote(noteId, target);
+    const target = privateSectionTarget(privateSpaces, folders, note.space_id, picked);
+    if (note.space_id === target.spaceId) {
+      if (note.folder_id !== target.folderId) void commitMoveNote(noteId, target);
+      return;
     }
+    const refusal = noteTransferRefusal(note, target.spaceId);
+    if (refusal) {
+      toast({ title: refusal, duration: 4000 });
+      return;
+    }
+    // A copy is never a menu move: Copy to Private is its own item.
+    if (transferBetween(note.space_id, target.spaceId)?.action !== "move") return;
+    confirmTransfer(note.space_id, target.spaceId, null, () => void commitMoveNote(noteId, target));
   };
 
+  // Move to {{workspace}} › Private: to the root of another workspace's Private, on this device
+  // (D8). Main makes that Private when this device has none yet.
+  const moveNoteToWorkspacePrivate = async (
+    note: NoteItem,
+    workspace: Workspace
+  ): Promise<void> => {
+    if (!canMoveNote(note)) return;
+    let spaceId: number | null = null;
+    try {
+      spaceId = (await window.electronAPI.getPrivateSpaceId?.(workspace.id)) ?? null;
+    } catch {
+      spaceId = null;
+    }
+    if (spaceId == null || spaceId === note.space_id) {
+      toast({ title: t("notes.spaces.couldNotMoveNote"), variant: "destructive" });
+      return;
+    }
+    await commitMoveNote(
+      note.id,
+      { spaceId, folderId: null },
+      t("notes.spaces.workspacePrivate", { workspace: workspace.name })
+    );
+  };
+
+  // Runs a move of the folder as it now stands (its name and space) and says why when main
+  // refuses: to another space, or under another folder.
   const moveFolderSafely = async (
-    folderId: number,
-    spaceId: number
-  ): Promise<{ success: boolean; error?: string }> => {
-    const result = await moveFolderToSpace(folderId, spaceId).catch((err: unknown) => ({
+    folder: FolderItem,
+    move: () => Promise<FolderMoveResult>
+  ): Promise<FolderMoveResult> => {
+    const result = await move().catch((err: unknown): FolderMoveResult => ({
       success: false,
       error: (err as Error).message,
     }));
-    if (!result.success) {
-      toast({
-        title: t("notes.spaces.couldNotMove"),
-        description: t(localMutationErrorKey(result.error)),
-        variant: "destructive",
-      });
-    }
+    if (!result.success) toastMoveRefusal("folder", folder.name, folder.space_id, result);
     return result;
   };
 
   const commitMoveFolder = async (folder: FolderItem, space: SpaceItem): Promise<void> => {
     const prevSpaceId = folder.space_id;
-    const result = await moveFolderSafely(folder.id, space.id);
+    const result = await moveFolderSafely(folder, () => moveFolderToSpace(folder.id, space.id));
     if (!result.success) return;
     revealContainer(space.id, null);
+    // A subfolder moved on its own becomes top-level there, and moving it back
+    // doesn't re-nest it, so its move stays one-way, as confirmed. A parent's
+    // subfolders move with it both ways.
+    if (folder.parent_folder_id != null) return;
     showUndoToast(folder.name, spaceDisplayName(space, t), () => {
       // Undo is a folder move like any other: after a role change it must
       // not bypass the destructive-folder-action rules in the new space.
+      // Main refuses it once the folder or a note in it reached the cloud (D31).
       const current = getFoldersValue().find((f) => f.id === folder.id);
       if (!current || !canManageFolderDestructive(current)) {
         toast({ title: t("notes.spaces.couldNotMove"), variant: "destructive" });
         return;
       }
-      void moveFolderSafely(folder.id, prevSpaceId);
+      void moveFolderSafely(current, () => moveFolderToSpace(current.id, prevSpaceId));
+    });
+  };
+
+  const commitMoveFolderToParent = async (
+    folder: FolderItem,
+    parentFolderId: number | null
+  ): Promise<void> => {
+    const prevParentId = folder.parent_folder_id;
+    const result = await moveFolderSafely(folder, () => setFolderParent(folder.id, parentFolderId));
+    if (!result.success) return;
+    revealContainer(folder.space_id, parentFolderId);
+    const parent = folders.find((f) => f.id === parentFolderId);
+    const target = parent ? defaultFolderDisplayName(parent, t) : t("notes.folders.topLevel");
+    showUndoToast(folder.name, target, () => {
+      void moveFolderSafely(folder, () => setFolderParent(folder.id, prevParentId));
     });
   };
 
   const requestMoveFolder = (folder: FolderItem, space: SpaceItem): void => {
     if (space.id === folder.space_id) return;
-    if (!allowsCrossSpaceMove(folder.space_id, space.id)) return;
+    // The Private section is one place: its folders are already in its Private.
+    if (inPrivateSection(folder.space_id) && inPrivateSection(space.id)) return;
+    // Folders only move: there is no copy of a team folder.
+    if (transferBetween(folder.space_id, space.id)?.action !== "move") return;
     if (!canManageFolderDestructive(folder)) return;
-    confirmCrossSpaceMove(space.id, true, () => void commitMoveFolder(folder, space));
+    confirmTransfer(folder.space_id, space.id, folder, () => void commitMoveFolder(folder, space));
   };
 
   const { dragState, noteDragHandlers, dropTargetHandlers } = useNoteDragAndDrop({
     untitledLabel: t("notes.list.untitled"),
-    onMoveToTarget: commitMoveNote,
-    onCrossSpaceDrop: (_note, target, commit) => {
-      confirmCrossSpaceMove(target.spaceId, false, commit);
+    onMoveToTarget: commitTransfer,
+    onCrossSpaceDrop: (note, target, commit) => {
+      confirmTransfer(note.spaceId, target.spaceId, null, commit);
     },
     canCrossSpaceDrop: (note, target) => {
-      if (!allowsCrossSpaceMove(note.spaceId, target.spaceId)) return false;
       const stored = getNoteFromStore(note.id);
-      return !!stored && canMoveNote(stored) && canChangeNoteScope(stored);
+      return !!stored && noteTransferRefusal(stored, target.spaceId) == null;
     },
-    onCrossSpaceVeto: (note) => {
+    onCrossSpaceVeto: (note, target) => {
       const stored = getNoteFromStore(note.id);
-      const scopeDenied = !!stored && !canChangeNoteScope(stored);
       toast({
-        title: t(scopeDenied ? "notes.spaces.cantMoveTeammate" : "notes.spaces.cantMoveOut"),
+        title:
+          (stored && noteTransferRefusal(stored, target.spaceId)) ??
+          t("notes.spaces.couldNotMoveNote"),
         duration: 4000,
       });
     },
+    // The Private section's rows stand for the dragged note's own Private (D22).
+    resolveDropTarget: (note, target) =>
+      privateSectionDropTarget(privateSpaces, folders, note.spaceId, target),
     onHoverTarget: (key) => setContainerExpanded(key, true),
   });
 
   const visibleRows = useMemo<TreeRow[]>(() => {
     const rows: TreeRow[] = [];
-    const pushPrivateSpace = (space: SpaceItem) => {
-      const spaceKey = spaceContainerKey(space.id);
-      if (!expanded.has(spaceKey)) return;
-      folders
-        .filter((f) => f.space_id === space.id)
-        .forEach((folder) => {
-          const folderKey = folderContainerKey(folder.id);
-          rows.push({ type: "folder", key: folderKey, folder, level: 1 });
-          if (expanded.has(folderKey)) {
-            (notesByContainer[folderKey] ?? []).forEach((note) => {
-              rows.push({
-                type: "note",
-                key: `n:${note.id}`,
-                note,
-                parentKey: folderKey,
-                level: 2,
-              });
-            });
-          }
+    const pushFolder = (
+      row: FolderRowGroup,
+      subfolders: FolderRowGroup[],
+      level: TreeLevel,
+      parentKey?: string
+    ) => {
+      const { folder, members } = row;
+      const folderKey = folderContainerKey(folder.id);
+      rows.push({ type: "folder", key: folderKey, folder, parentKey, level });
+      if (!expanded.has(folderKey)) return;
+      const childLevel = (level + 1) as TreeLevel;
+      subfolders.forEach((subfolder) => pushFolder(subfolder, [], childLevel, folderKey));
+      const { notes: shownNotes, hiddenCount } = folderRowNotes(
+        members,
+        notesByContainer,
+        folderCounts,
+        activeNote
+      );
+      shownNotes.forEach((note) => {
+        rows.push({
+          type: "note",
+          key: `n:${note.id}`,
+          note,
+          parentKey: folderKey,
+          level: childLevel,
         });
-      (notesByContainer[spaceKey] ?? []).forEach((note) => {
+      });
+      if (hiddenCount > 0) {
+        rows.push({
+          type: "more",
+          key: `more:${folder.id}`,
+          folder,
+          parentKey: folderKey,
+          level: childLevel,
+        });
+      }
+    };
+    const pushFolderRows = (folderRows: FolderRowGroup[], level: TreeLevel, parentKey?: string) => {
+      folderRowTree(folderRows).forEach(({ group, subfolders }) =>
+        pushFolder(group, subfolders, level, parentKey)
+      );
+    };
+    if (privateSpace && expanded.has(spaceContainerKey(privateSpace.id))) {
+      pushFolderRows(privateFolderGroups, 1);
+      privateRootNotes.forEach((note) => {
         rows.push({ type: "note", key: `n:${note.id}`, note, level: 1 });
       });
-    };
-    const pushSpace = (space: SpaceItem) => {
-      const spaceKey = spaceContainerKey(space.id);
-      rows.push({ type: "space", key: spaceKey, space });
-      if (!expanded.has(spaceKey)) return;
-      folders
-        .filter((f) => f.space_id === space.id)
-        .forEach((folder) => {
-          const folderKey = folderContainerKey(folder.id);
-          rows.push({ type: "folder", key: folderKey, folder, parentKey: spaceKey, level: 2 });
-          if (expanded.has(folderKey)) {
-            (notesByContainer[folderKey] ?? []).forEach((note) => {
-              rows.push({
-                type: "note",
-                key: `n:${note.id}`,
-                note,
-                parentKey: folderKey,
-                level: 3,
-              });
-            });
-          }
+    }
+    if (teamCapability) {
+      teamSpaces.forEach((space) => {
+        const spaceKey = spaceContainerKey(space.id);
+        rows.push({ type: "space", key: spaceKey, space });
+        if (!expanded.has(spaceKey)) return;
+        pushFolderRows(folderRowsBySpace.get(space.id) ?? [], 2, spaceKey);
+        (notesByContainer[spaceKey] ?? []).forEach((note) => {
+          rows.push({ type: "note", key: `n:${note.id}`, note, parentKey: spaceKey, level: 2 });
         });
-      (notesByContainer[spaceKey] ?? []).forEach((note) => {
-        rows.push({ type: "note", key: `n:${note.id}`, note, parentKey: spaceKey, level: 2 });
       });
-    };
-    privateSpaces.forEach(pushPrivateSpace);
-    if (teamCapability) orderedTeamSpaces.forEach(pushSpace);
+    }
     return rows;
-  }, [privateSpaces, orderedTeamSpaces, folders, notesByContainer, expanded, teamCapability]);
+  }, [
+    privateSpace,
+    privateFolderGroups,
+    privateRootNotes,
+    teamSpaces,
+    folderRowsBySpace,
+    notesByContainer,
+    expanded,
+    teamCapability,
+    activeNote,
+    folderCounts,
+  ]);
 
   const effectiveFocusKey =
     focusedKey && visibleRows.some((r) => r.key === focusedKey)
@@ -1532,7 +2446,9 @@ export default function SpacesTree({
   };
 
   const activateRow = (row: TreeRow) => {
-    if (row.type === "space") {
+    if (row.type === "more") {
+      setOpenFolderId(row.folder.id);
+    } else if (row.type === "space") {
       // Deselect the note so the main pane shows the container overview.
       setActiveNoteId(null);
       setActiveContext(row.space.id, null);
@@ -1551,25 +2467,64 @@ export default function SpacesTree({
     setRenameValue(folder.name);
   };
 
-  const startRenameSpace = (space: SpaceItem, focus: "name" | "emoji") => {
-    setRenamingSpaceId(space.id);
-    setRenameSpaceName(space.name);
-    setRenameSpaceEmoji(space.emoji ?? "");
-    setSpaceRenameFocus(focus);
+  const openSpaceSettings = (space: SpaceItem) => {
+    setSettingsSpaceId(space.id);
+    setSettingsOpen(true);
+  };
+
+  // A folder holding the note being recorded isn't deleted: the recording would go on writing
+  // into a deleted note, and its transcript would go with the folder. The user stops it first.
+  const refuseDeleteWhileRecording = (recording: NoteItem): void => {
+    toast({
+      title: t("notes.folders.couldNotDelete"),
+      description: t("notes.folders.recordingInFolder", {
+        title: recording.title || t("notes.list.untitled"),
+      }),
+      variant: "destructive",
+    });
   };
 
   const requestDeleteFolder = (folder: FolderItem) => {
     if (!canManageFolderDestructive(folder)) return;
-    const count = folderCounts[folder.id] ?? 0;
+    // Main deletes the subfolders and all their notes along with the folder.
+    const subfolders = folderNodes.find((node) => node.folder.id === folder.id)?.subfolders ?? [];
+    const folderIds = new Set([folder.id, ...subfolders.map((subfolder) => subfolder.id)]);
+    const recordingCheck = recordingNoteInFolders(folderIds);
+    if (recordingCheck) {
+      void recordingCheck.then((recording) => {
+        if (recording) refuseDeleteWhileRecording(recording);
+        else confirmDeleteFolder(folder, folderIds);
+      });
+      return;
+    }
+    confirmDeleteFolder(folder, folderIds);
+  };
+
+  const confirmDeleteFolder = (folder: FolderItem, folderIds: ReadonlySet<number>): void => {
+    const contents = folderContents(folder);
     showConfirmDialog({
       title: t("notes.folders.deleteTitle"),
       description:
-        count > 0
-          ? t("notes.folders.deleteDescription", { name: folder.name, count })
-          : t("notes.folders.deleteDescriptionEmpty", { name: folder.name }),
+        contents.subfolderCount > 0
+          ? t("notes.folders.deleteDescriptionSubfolders", {
+              name: folder.name,
+              ...folderContentsLabels(contents),
+            })
+          : contents.noteCount > 0
+            ? t("notes.folders.deleteDescription", {
+                name: folder.name,
+                count: contents.noteCount,
+              })
+            : t("notes.folders.deleteDescriptionEmpty", { name: folder.name }),
       confirmText: t("notes.folders.deleteConfirm"),
       variant: "destructive",
       onConfirm: async () => {
+        // A recording may have started in the folder while the dialog was open.
+        const recording = await recordingNoteInFolders(folderIds);
+        if (recording) {
+          refuseDeleteWhileRecording(recording);
+          return;
+        }
         const result = await deleteFolder(folder.id);
         if (!result.success && result.error) {
           toast({
@@ -1586,25 +2541,32 @@ export default function SpacesTree({
     setDeleteSpaceTarget(space);
   };
 
-  const performDeleteSpace = async (space: SpaceItem) => {
-    const result = await deleteSpace(space);
-    if (!result.success) {
-      toast({
-        title: t("notes.spaces.couldNotDelete"),
-        description: t(localMutationErrorKey(result.error)),
-        variant: "destructive",
-      });
-      return;
-    }
-    toast({ title: t("notes.spaces.deleted", { space: space.name }) });
-  };
-
   const handleRowKeyDown = (e: React.KeyboardEvent<HTMLDivElement>, row: TreeRow) => {
     if (e.target !== e.currentTarget) return;
     const idx = visibleRows.findIndex((r) => r.key === row.key);
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n") {
       e.preventDefault();
       if (activeContext) onNewNote(activeContext.spaceId, activeContext.folderId);
+      return;
+    }
+    const horizontalIntent = treeHorizontalIntent(e.key, i18n.dir());
+    if (horizontalIntent === "inward") {
+      e.preventDefault();
+      if (row.type === "note" || row.type === "more") return;
+      if (!expanded.has(row.key)) {
+        setContainerExpanded(row.key, true);
+      } else if (visibleRows[idx + 1]?.parentKey === row.key) {
+        focusRow(visibleRows[idx + 1]?.key);
+      }
+      return;
+    }
+    if (horizontalIntent === "outward") {
+      e.preventDefault();
+      if (row.type !== "note" && row.type !== "more" && expanded.has(row.key)) {
+        setContainerExpanded(row.key, false);
+      } else if (row.parentKey) {
+        focusRow(row.parentKey);
+      }
       return;
     }
     switch (e.key) {
@@ -1616,23 +2578,6 @@ export default function SpacesTree({
         e.preventDefault();
         focusRow(visibleRows[idx - 1]?.key);
         break;
-      case "ArrowRight":
-        e.preventDefault();
-        if (row.type === "note") break;
-        if (!expanded.has(row.key)) {
-          setContainerExpanded(row.key, true);
-        } else if (visibleRows[idx + 1]?.parentKey === row.key) {
-          focusRow(visibleRows[idx + 1]?.key);
-        }
-        break;
-      case "ArrowLeft":
-        e.preventDefault();
-        if (row.type !== "note" && expanded.has(row.key)) {
-          setContainerExpanded(row.key, false);
-        } else if (row.parentKey) {
-          focusRow(row.parentKey);
-        }
-        break;
       case "F2":
         e.preventDefault();
         if (row.type === "folder" && !row.folder.is_default) {
@@ -1642,7 +2587,7 @@ export default function SpacesTree({
           row.space.kind === "team" &&
           canManageTeamSpace(row.space)
         ) {
-          startRenameSpace(row.space, "name");
+          openSpaceSettings(row.space);
         }
         break;
       case "Delete":
@@ -1685,27 +2630,30 @@ export default function SpacesTree({
     onFocus: () => setFocusedKey(key),
   });
 
-  const startCreateFolder = (space: SpaceItem) => {
-    setContainerExpanded(spaceContainerKey(space.id), true);
-    setCreatingFolderSpaceId(space.id);
+  const startCreateFolder = (spaceId: number, parentFolderId: number | null = null) => {
+    revealContainer(spaceId, parentFolderId);
+    setCreatingFolder({ spaceId, parentFolderId });
     setNewFolderName("");
   };
 
   const confirmCreateFolder = async (): Promise<string | null> => {
-    const spaceId = creatingFolderSpaceId;
+    const target = creatingFolder;
     const trimmed = newFolderName.trim();
-    setCreatingFolderSpaceId(null);
+    setCreatingFolder(null);
     setNewFolderName("");
-    if (spaceId == null || !trimmed) return null;
-    const result = await createFolder(trimmed, spaceId);
+    if (!target || !trimmed) return null;
+    const result = await createFolder(trimmed, target.spaceId, target.parentFolderId);
     if (result.success && result.folder) {
-      setActiveContext(spaceId, result.folder.id);
+      setActiveContext(target.spaceId, result.folder.id);
       return folderContainerKey(result.folder.id);
     }
     if (result.error) {
       toast({
         title: t("notes.folders.couldNotCreate"),
-        description: t(localMutationErrorKey(result.error)),
+        description: folderMutationErrorDescription(result, folders, t, {
+          name: trimmed,
+          nested: target.parentFolderId != null,
+        }),
         variant: "destructive",
       });
     }
@@ -1722,38 +2670,20 @@ export default function SpacesTree({
     if (!result.success && result.error) {
       toast({
         title: t("notes.folders.couldNotRename"),
-        description: t(localMutationErrorKey(result.error)),
+        description: folderMutationErrorDescription(result, folders, t, {
+          name: trimmed,
+          nested: folders.find((folder) => folder.id === folderId)?.parent_folder_id != null,
+        }),
         variant: "destructive",
       });
     }
-  };
-
-  const confirmSpaceRename = async () => {
-    const spaceId = renamingSpaceId;
-    if (spaceId == null) return;
-    const space = spaces.find((s) => s.id === spaceId);
-    const name = renameSpaceName.trim();
-    const emoji = renameSpaceEmoji.trim() || null;
-    setRenamingSpaceId(null);
-    if (!space || !name) return;
-    if (name === space.name && emoji === (space.emoji ?? null)) return;
-    const result = await renameSpace(space, { name, emoji });
-    if (!result.success) {
-      toast({
-        title: t("notes.spaces.couldNotRename"),
-        description: t(localMutationErrorKey(result.error)),
-        variant: "destructive",
-      });
-      return;
-    }
-    toast({ title: t("notes.spaces.renamed", { space: name }) });
   };
 
   const renderNote = (
     note: NoteItem,
-    level: 1 | 2 | 3,
-    parentKey?: string,
-    indentClassName?: string
+    level: TreeLevel,
+    parentKey: string | undefined,
+    indentClassName: string
   ) => (
     <NoteLeaf
       key={note.id}
@@ -1769,13 +2699,20 @@ export default function SpacesTree({
         spaceId: note.space_id,
       })}
       spaces={noteMoveTargets(note)}
-      folders={folders}
+      folderRows={folderRowsBySpace}
+      otherWorkspaces={otherWorkspacesFor(note)}
       noteFilesEnabled={noteFilesEnabled}
       fileManagerName={fileManagerName}
       canDelete={canDeleteNote(note)}
       canMove={canMoveNote(note)}
       onOpen={() => activateRow({ type: "note", key: `n:${note.id}`, note, parentKey, level })}
       onMove={(target) => requestMoveNote(note.id, target)}
+      onMoveToWorkspace={(workspace) => void moveNoteToWorkspacePrivate(note, workspace)}
+      onCopyToPrivate={
+        spacesById.get(note.space_id)?.kind === "team"
+          ? () => void copyNoteToPrivate(note)
+          : undefined
+      }
       onCreateFolderAndMove={onCreateFolderAndMove}
       onDelete={() => requestDeleteNote(note)}
       a11y={a11yFor(`n:${note.id}`)}
@@ -1783,15 +2720,56 @@ export default function SpacesTree({
     />
   );
 
-  const renderFolder = (folder: FolderItem, parentKey?: string, level: 1 | 2 = 2) => {
+  const renderNewFolderInput = (indentClassName: string, restoreFocus: () => void) => (
+    <div className={cn(indentClassName, "pe-2")}>
+      <input
+        dir="auto"
+        autoFocus
+        value={newFolderName}
+        onChange={(e) => setNewFolderName(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            void confirmCreateFolder().then((key) => key && focusRowSoon(key));
+          }
+          if (e.key === "Escape") {
+            setCreatingFolder(null);
+            setNewFolderName("");
+            restoreFocus();
+          }
+        }}
+        onBlur={confirmCreateFolder}
+        placeholder={t("notes.folders.folderName")}
+        className={cn(FOLDER_INPUT_CLASS, "placeholder:text-foreground/45")}
+      />
+    </div>
+  );
+
+  const renderFolder = (
+    row: FolderRowGroup,
+    subfolders: FolderRowGroup[],
+    flattened: boolean,
+    depth: 0 | 1,
+    parentKey?: string
+  ) => {
+    const { folder, members } = row;
     const folderKey = folderContainerKey(folder.id);
+    const indent = ROW_INDENT[flattened ? "personal" : "team"];
+    const level = (depth + (flattened ? 1 : 2)) as TreeLevel;
+    const childLevel = (level + 1) as TreeLevel;
     const isExpanded = expanded.has(folderKey);
     const isRenaming = renamingFolderId === folder.id;
+    const {
+      notes: shownNotes,
+      hiddenCount,
+      total,
+      count,
+    } = folderRowNotes(members, notesByContainer, folderCounts, activeNote);
 
     if (isRenaming) {
       return (
-        <div key={folder.id} role="none" className={cn(level === 1 ? "pl-2" : "pl-[14px]", "pr-2")}>
+        <div key={folder.id} role="none" className={cn(indent.folder[depth], "pe-2")}>
           <input
+            dir="auto"
             autoFocus
             value={renameValue}
             onChange={(e) => setRenameValue(e.target.value)}
@@ -1819,10 +2797,17 @@ export default function SpacesTree({
         <FolderRow
           folder={folder}
           level={level}
+          indentClassName={indent.folder[depth]}
+          folders={folders}
           spaces={moveTargetsBySpace.get(folder.space_id) ?? []}
+          currentSpaceId={
+            privateSpace && inPrivateSection(folder.space_id) ? privateSpace.id : folder.space_id
+          }
           isExpanded={isExpanded}
-          isActive={activeContext?.folderId === folder.id}
-          count={folderCounts[folder.id] ?? 0}
+          isActive={
+            activeNoteId == null && members.some((member) => member.id === activeContext?.folderId)
+          }
+          count={count}
           isDragOver={dragState.dragOverKey === folderKey}
           isDropSuccess={dragState.dropSuccessKey === folderKey}
           dropHandlers={dropTargetHandlers({
@@ -1838,7 +2823,10 @@ export default function SpacesTree({
             activateRow({ type: "folder", key: folderKey, folder, parentKey, level })
           }
           onToggle={() => toggleContainerExpanded(folderKey)}
+          onNewNote={() => onNewNote(folder.space_id, folder.id)}
+          onNewSubfolder={() => startCreateFolder(folder.space_id, folder.id)}
           onRename={() => startRenameFolder(folder)}
+          onMoveToFolder={(parentFolderId) => void commitMoveFolderToParent(folder, parentFolderId)}
           onMoveToSpace={(space) => requestMoveFolder(folder, space)}
           onDelete={() => requestDeleteFolder(folder)}
           a11y={a11yFor(folderKey)}
@@ -1846,8 +2834,34 @@ export default function SpacesTree({
         />
         <TreeChildren open={isExpanded}>
           <div className="space-y-px">
-            {(notesByContainer[folderKey] ?? []).map((note) =>
-              level === 1 ? renderNote(note, 2, folderKey, "pl-8") : renderNote(note, 3, folderKey)
+            {subfolders.map((subfolder) => renderFolder(subfolder, [], flattened, 1, folderKey))}
+            {creatingFolder?.parentFolderId === folder.id &&
+              renderNewFolderInput(indent.folder[depth + 1], () => focusRowSoon(folderKey))}
+            {shownNotes.map((note) =>
+              renderNote(note, childLevel, folderKey, indent.note[depth + 1])
+            )}
+            {hiddenCount > 0 && (
+              <FolderNotesPopover
+                folder={folder}
+                folderIds={members.map((member) => member.id)}
+                total={total}
+                hiddenCount={hiddenCount}
+                activeNoteId={activeNoteId}
+                level={childLevel}
+                indentClassName={indent.more[depth + 1]}
+                open={openFolderId === folder.id}
+                onOpenChange={(open) => setOpenFolderId(open ? folder.id : null)}
+                a11y={a11yFor(`more:${folder.id}`)}
+                onPick={(note, keyboard) => {
+                  setActiveNoteId(note.id);
+                  if (keyboard) focusRowSoon(`n:${note.id}`);
+                  else setFocusedKey(`n:${note.id}`);
+                }}
+                onOpenFolder={() => {
+                  setActiveNoteId(null);
+                  setActiveContext(folder.space_id, folder.id);
+                }}
+              />
             )}
           </div>
         </TreeChildren>
@@ -1857,51 +2871,39 @@ export default function SpacesTree({
 
   const renderSpaceContents = (space: SpaceItem, flattened = false) => {
     const spaceKey = spaceContainerKey(space.id);
-    const spaceFolders = folders.filter((f) => f.space_id === space.id);
     const rootNotes = notesByContainer[spaceKey];
+    const indent = ROW_INDENT[flattened ? "personal" : "team"];
+    const parentKey = flattened ? undefined : spaceKey;
+    // Flattened, this is the Private section: every Private it stands for.
+    const folderRows = flattened
+      ? privateFolderGroups
+      : (folderRowsBySpace.get(space.id) ?? spaceFolderRows(space, folders));
+    const shownRootNotes = flattened ? privateRootNotes : (rootNotes ?? []);
     const showSkeletons =
       space.kind === "team" &&
       space.sync_status === "pending" &&
-      spaceFolders.length === 0 &&
+      folderRows.length === 0 &&
       rootNotes === undefined;
     const showEmptySpace =
-      space.kind === "team" && spaceFolders.length === 0 && rootNotes?.length === 0;
+      space.kind === "team" && folderRows.length === 0 && rootNotes?.length === 0;
 
     return (
       <div className="space-y-px">
-        {spaceFolders.map((folder) =>
-          flattened ? renderFolder(folder, undefined, 1) : renderFolder(folder, spaceKey)
+        {folderRowTree(folderRows).map(({ group, subfolders }) =>
+          renderFolder(group, subfolders, flattened, 0, parentKey)
         )}
-        {creatingFolderSpaceId === space.id && (
-          <div className={cn(flattened ? "pl-2" : "pl-[14px]", "pr-2")}>
-            <input
-              autoFocus
-              value={newFolderName}
-              onChange={(e) => setNewFolderName(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  void confirmCreateFolder().then((key) => key && focusRowSoon(key));
-                }
-                if (e.key === "Escape") {
-                  setCreatingFolderSpaceId(null);
-                  setNewFolderName("");
-                  if (flattened) privateSectionToggleRef.current?.focus();
-                  else focusRowSoon(spaceKey);
-                }
-              }}
-              onBlur={confirmCreateFolder}
-              placeholder={t("notes.folders.folderName")}
-              className={cn(FOLDER_INPUT_CLASS, "placeholder:text-foreground/20")}
-            />
-          </div>
-        )}
-        {(rootNotes ?? []).map((note) =>
-          flattened ? renderNote(note, 1, undefined, "pl-[30px]") : renderNote(note, 2, spaceKey)
+        {creatingFolder?.spaceId === space.id &&
+          creatingFolder.parentFolderId == null &&
+          renderNewFolderInput(indent.folder[0], () =>
+            flattened ? privateSectionToggleRef.current?.focus() : focusRowSoon(spaceKey)
+          )}
+        {shownRootNotes.map((note) =>
+          renderNote(note, flattened ? 1 : 2, parentKey, indent.note[0])
         )}
         {showSkeletons && <SkeletonRows />}
         {showEmptySpace && (
-          <div className="pl-[18px] pr-2 py-1">
-            <p className="text-xs text-foreground/40 leading-relaxed mb-1.5">
+          <div className="ps-[18px] pe-2 py-1">
+            <p className="text-xs text-foreground/60 leading-relaxed mb-1.5">
               {t("notes.spaces.emptySpace", { space: space.name })}
             </p>
             <Button
@@ -1931,87 +2933,38 @@ export default function SpacesTree({
       (spaceRootCounts[space.id] ?? 0);
     return (
       <div key={space.id} role="none">
-        {renamingSpaceId === space.id ? (
-          <div
-            role="none"
-            className="flex items-center gap-1 h-[30px] px-2"
-            onBlur={(e) => {
-              // The emoji grid is portaled: while it's open, focus sits outside
-              // this row and a blur-commit would unmount the picker mid-pick.
-              if (emojiPickerOpenRef.current) return;
-              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                confirmSpaceRename();
-              }
-            }}
-            onKeyDown={(e) => {
-              // Portal events bubble through the React tree — Enter/Escape
-              // inside the open picker must not commit or cancel the rename.
-              if (emojiPickerOpenRef.current) return;
-              if (e.key === "Enter") {
-                confirmSpaceRename();
-                focusRowSoon(spaceKey);
-              }
-              if (e.key === "Escape") {
-                setRenamingSpaceId(null);
-                focusRowSoon(spaceKey);
-              }
-            }}
-          >
-            <EmojiPickerInput
-              autoFocus={spaceRenameFocus === "emoji"}
-              value={renameSpaceEmoji}
-              onChange={setRenameSpaceEmoji}
-              ariaLabel={t("notes.spaces.changeEmoji")}
-              className={cn(FOLDER_INPUT_CLASS, "w-8 shrink-0 px-0 text-center")}
-              onPickerOpenChange={(open) => {
-                emojiPickerOpenRef.current = open;
-              }}
-            />
-            <input
-              autoFocus={spaceRenameFocus === "name"}
-              value={renameSpaceName}
-              onChange={(e) => setRenameSpaceName(e.target.value)}
-              onFocus={(e) => e.currentTarget.select()}
-              aria-label={t("notes.spaces.rename")}
-              className={FOLDER_INPUT_CLASS}
-            />
-          </div>
-        ) : (
-          <SpaceRow
-            space={space}
-            displayName={displayName}
-            isExpanded={isExpanded}
-            isActive={activeContext?.spaceId === space.id && activeContext.folderId == null}
-            count={noteCount}
-            isDragOver={dragState.dragOverKey === spaceKey}
-            isDropSuccess={dragState.dropSuccessKey === spaceKey}
-            dropHandlers={dropTargetHandlers({ spaceId: space.id, folderId: null })}
-            canManage={canManageTeamSpace(space)}
-            onActivate={() => activateRow({ type: "space", key: spaceKey, space })}
-            onToggle={() => toggleContainerExpanded(spaceKey)}
-            onNewFolder={() => startCreateFolder(space)}
-            onMembers={() => {
-              setMembersSpaceId(space.id);
-              setMembersOpen(true);
-            }}
-            onRename={(focus) => startRenameSpace(space, focus)}
-            onDelete={() => requestDeleteSpace(space)}
-            a11y={a11yFor(spaceKey)}
-            t={t}
-          />
-        )}
+        <SpaceRow
+          space={space}
+          displayName={displayName}
+          isExpanded={isExpanded}
+          isActive={
+            activeNoteId == null &&
+            activeContext?.spaceId === space.id &&
+            activeContext.folderId == null
+          }
+          count={noteCount}
+          isDragOver={dragState.dragOverKey === spaceKey}
+          isDropSuccess={dragState.dropSuccessKey === spaceKey}
+          dropHandlers={dropTargetHandlers({ spaceId: space.id, folderId: null })}
+          onActivate={() => activateRow({ type: "space", key: spaceKey, space })}
+          onToggle={() => toggleContainerExpanded(spaceKey)}
+          onNewFolder={() => startCreateFolder(space.id)}
+          onSettings={() => openSpaceSettings(space)}
+          a11y={a11yFor(spaceKey)}
+          t={t}
+        />
         <TreeChildren open={isExpanded}>{renderSpaceContents(space)}</TreeChildren>
       </div>
     );
   };
 
-  const membersSpace =
-    membersSpaceId != null ? spaces.find((s) => s.id === membersSpaceId) : undefined;
+  const settingsSpace =
+    settingsSpaceId != null ? spaces.find((s) => s.id === settingsSpaceId) : undefined;
 
   if (isTreeLoading && spaces.length === 0) {
     return (
       <div className="flex-1 flex items-start justify-center py-8">
-        <Loader2 size={12} className="animate-spin text-foreground/15" />
+        <Loader2 size={12} className="animate-spin text-foreground/45" />
       </div>
     );
   }
@@ -2021,11 +2974,12 @@ export default function SpacesTree({
       <div
         role="tree"
         aria-label={t("notes.list.title")}
-        className="flex-1 overflow-y-auto px-1.5 pb-2 space-y-px"
+        className="scrollbar-hidden flex-1 overflow-y-auto px-1.5 pb-2 space-y-px"
       >
         <div role="none" className="group/section">
           <SectionHeader
             label={t("notes.spaces.privateSpaces")}
+            icon={<Lock size={12} className="text-foreground/55" />}
             expanded={privateSectionExpanded}
             onToggle={() => {
               if (privateSpace) toggleContainerExpanded(spaceContainerKey(privateSpace.id));
@@ -2048,7 +3002,7 @@ export default function SpacesTree({
                   variant="ghost"
                   size="icon"
                   aria-label={t("notes.context.newFolder")}
-                  onClick={() => startCreateFolder(privateSpace)}
+                  onClick={() => startCreateFolder(privateSpace.id)}
                   className={cn(HOVER_REVEAL_BUTTON_CLASS, "group-hover/section:opacity-100")}
                 >
                   <Plus size={12} />
@@ -2063,15 +3017,16 @@ export default function SpacesTree({
             </TreeChildren>
           )}
         </div>
+        <DeviceNotesSection
+          workspaceId={privateSpace?.workspace_id ?? null}
+          folderRows={privateFolderGroups}
+          privateSpaceId={privateSpace?.id ?? null}
+        />
         {teamCapability && (
           <div role="none" className="group/section">
             <SectionHeader
-              label={
-                showWorkspaceGroups
-                  ? t("workspaces.switcher.workspaces")
-                  : t("notes.spaces.teamSpaces")
-              }
-              className="mt-3"
+              label={t("notes.spaces.teamSpaces")}
+              className="mt-4"
               action={
                 <div className="flex items-center gap-px">
                   {onShowStructureIntro && (
@@ -2085,14 +3040,12 @@ export default function SpacesTree({
                       <Info size={11} />
                     </Button>
                   )}
-                  {/* With one workspace the header + is unambiguous; with several,
-                      each workspace row carries its own + instead. */}
-                  {canCreateTeamSpace && !showWorkspaceGroups && (
+                  {canCreateTeamSpace && (
                     <Button
                       variant="ghost"
                       size="icon"
                       aria-label={t("notes.spaces.newSpace")}
-                      onClick={() => openCreateSpace()}
+                      onClick={() => openCreateSpace(activeWorkspace?.id ?? null)}
                       className={cn(HOVER_REVEAL_BUTTON_CLASS, "group-hover/section:opacity-100")}
                     >
                       <Plus size={12} />
@@ -2105,88 +3058,35 @@ export default function SpacesTree({
               <SkeletonRows />
             ) : (
               <>
-                {showWorkspaceGroups
-                  ? teamSpaceGroups.map(({ workspace, spaces: workspaceSpaces }) => (
-                      <div
-                        key={workspace.id}
-                        role="group"
-                        aria-label={workspace.name}
-                        className="mt-1 group/workspace"
-                      >
-                        <div
-                          role="none"
-                          className="flex items-center justify-between h-5 pl-4 pr-2"
-                        >
-                          <span
-                            title={workspace.name}
-                            className="min-w-0 text-[10px] font-medium text-foreground/40 truncate"
-                          >
-                            {workspace.name}
-                          </span>
-                          {canManageWorkspace(workspace.role) && (
-                            <Button
-                              variant="ghost"
-                              size="icon"
-                              aria-label={t("notes.spaces.newSpaceInWorkspace", {
-                                workspace: workspace.name,
-                              })}
-                              onClick={() => openCreateSpace(workspace.id)}
-                              className={cn(
-                                HOVER_REVEAL_BUTTON_CLASS,
-                                "group-hover/workspace:opacity-100"
-                              )}
-                            >
-                              <Plus size={12} />
-                            </Button>
-                          )}
-                        </div>
-                        {workspaceSpaces.map(renderSpace)}
-                      </div>
-                    ))
-                  : teamSpaces.map(renderSpace)}
-                {showWorkspaceGroups && ungroupedTeamSpaces.map(renderSpace)}
-                {teamSpaces.length === 0 &&
-                  (canCreateTeamSpace ? (
-                    // Grouped view already offers a + on each manageable workspace row.
-                    !showWorkspaceGroups && (
-                      <div className="pl-[18px] pr-2 py-1">
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => openCreateSpace()}
-                          className="h-6 px-2 text-xs gap-1 text-primary/70 hover:text-primary hover:bg-primary/8"
-                        >
-                          <Plus size={11} />
-                          {t("notes.spaces.newSpace")}
-                        </Button>
-                      </div>
-                    )
-                  ) : (
-                    <p className="pl-[18px] pr-2 py-1 text-xs text-foreground/40 leading-relaxed">
+                {teamSpaces.map(renderSpace)}
+                {teamSpaces.length === 0 && (
+                  <div role="none" className="flex flex-col items-center px-3 py-6 text-center">
+                    <ThemedEmptyIllustration
+                      light={sharedSpaceEmptyLight}
+                      dark={sharedSpaceEmptyDark}
+                      width={134}
+                      height={139}
+                    />
+                    <p className="mt-1 text-sm font-semibold text-foreground">
+                      {t("notes.spaces.emptyTeamTitle")}
+                    </p>
+                    <p className="mt-2 text-xs text-muted-foreground">
                       {t("notes.spaces.emptyTeamHint")}
                     </p>
-                  ))}
+                    {canCreateTeamSpace && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => openCreateSpace(activeWorkspace?.id ?? null)}
+                        className="mt-3 h-7 gap-1 text-xs text-primary"
+                      >
+                        <Plus size={11} />
+                        {t("notes.spaces.newSpace")}
+                      </Button>
+                    )}
+                  </div>
+                )}
               </>
-            )}
-          </div>
-        )}
-        {!teamCapability && isSignedIn && !isSubscribed && (
-          <div role="none">
-            <SectionHeader label={t("notes.spaces.teamSpaces")} className="mt-3" />
-            <p className="pl-[18px] pr-2 py-1 text-xs text-foreground/40 leading-relaxed">
-              {t("notes.spaces.lockedPitch")}
-            </p>
-            {onUpgrade && (
-              <div className="pl-[18px] pr-2 pb-1">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={onUpgrade}
-                  className="h-6 px-2 text-xs gap-1 text-primary/70 hover:text-primary hover:bg-primary/8"
-                >
-                  {t("settingsPage.account.pricing.upgrade")}
-                </Button>
-              </div>
             )}
           </div>
         )}
@@ -2199,18 +3099,22 @@ export default function SpacesTree({
           if (!open) setCreateSpaceWorkspaceId(null);
         }}
         initialWorkspaceId={createSpaceWorkspaceId}
-        onOpenWorkspaceBilling={onOpenWorkspaceBilling}
       />
 
-      {membersSpace && (
-        <SpaceMembersDialog space={membersSpace} open={membersOpen} onOpenChange={setMembersOpen} />
+      {settingsSpace && (
+        <SpaceSettingsDialog
+          space={settingsSpace}
+          open={settingsOpen}
+          onOpenChange={setSettingsOpen}
+          onCloseAutoFocus={(event) => {
+            // No trigger element to return to: the row the settings belong to is the natural target.
+            event.preventDefault();
+            focusRow(spaceContainerKey(settingsSpace.id));
+          }}
+        />
       )}
 
-      <DeleteSpaceDialog
-        space={deleteSpaceTarget}
-        onClose={() => setDeleteSpaceTarget(null)}
-        onConfirm={(space) => void performDeleteSpace(space)}
-      />
+      <DeleteSpaceDialog space={deleteSpaceTarget} onClose={() => setDeleteSpaceTarget(null)} />
 
       <ConfirmDialog
         open={confirmDialog.open}

@@ -78,13 +78,11 @@ export interface BrandConfig {
   /** Theme values. */
   theme: BrandTheme;
   /**
-   * Auto-update. `enabled:false` disables checks entirely. When enabled with
-   * `feedUrl:null`, the bundled `app-update.yml` (GitHub provider from the
-   * electron-builder publish config) is used — it also carries release notes
-   * for the in-app changelog. A non-null `feedUrl` overrides with a generic
-   * electron-updater server.
+   * Auto-update. `enabled:false` disables updates entirely. A non-null `feedUrl`
+   * uses a generic electron-updater server; otherwise updates come from this
+   * fork's GitHub releases (`owner`/`repo`), whose notes feed the changelog.
    */
-  update: { enabled: boolean; feedUrl: string | null };
+  update: { enabled: boolean; feedUrl: string | null; owner: string; repo: string };
   /** External URLs. null => hidden / not applicable. */
   urls: {
     docs: string | null;
@@ -116,7 +114,8 @@ const SCOPE_ENV_SUFFIX: Record<BrandModelScope, string> = {
   chatIntelligence: "CHAT_INTELLIGENCE",
 };
 
-const env = import.meta.env as unknown as Record<string, string | undefined>;
+// `import.meta.env` only exists under Vite; plain Node (tests, main process) sees undefined.
+const env = (import.meta.env ?? {}) as unknown as Record<string, string | undefined>;
 
 function applyEnvOverrides(config: BrandConfig): BrandConfig {
   const regions = {} as Record<BrandRegionId, BrandRegion>;

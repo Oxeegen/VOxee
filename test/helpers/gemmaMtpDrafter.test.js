@@ -30,7 +30,12 @@ function loadModelManager() {
   };
 
   try {
-    return require("../../src/helpers/modelManagerBridge.js").default;
+    const modelManager = require("../../src/helpers/modelManagerBridge.js").default;
+    // Pin modelsDir to the temp home. getCacheRoot() prefers OPENWHISPR_CACHE_ROOT,
+    // XDG_CACHE_HOME (linux) and USERPROFILE (win32) over the stubbed home, and
+    // migrates model folders when they differ, so it must not run here (#3244).
+    modelManager.getModelsDir = () => path.join(electronHome, ".cache", "openwhispr", "models");
+    return modelManager;
   } finally {
     Module._load = originalLoad;
   }
@@ -116,6 +121,9 @@ test("deleteModel removes the drafter alongside the main file, ignoring a missin
   });
 });
 
+// Context size is the third restart trigger; it is covered in
+// test/helpers/llamaServerContext.test.js. Every start() here passes the same
+// (default) context, so this file isolates the model/drafter dimension.
 test("llama-server start restarts only when model or drafter presence changes", async () => {
   const LlamaServerManager = require("../../src/helpers/llamaServer.js");
   const manager = new LlamaServerManager();

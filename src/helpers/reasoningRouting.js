@@ -1,5 +1,9 @@
 // Map a reasoning cloud routing to the InferenceMode its Settings tab selects on.
 // Mirrors deriveTranscriptionMode (byok custom → self-hosted, other cloud → providers).
+const defaultModelOf = (provider) =>
+  (provider?.models?.find((model) => model.id === provider.defaultModel) ?? provider?.models?.[0])
+    ?.id;
+
 export function deriveReasoningMode(cloudMode, provider) {
   if (cloudMode === "byok") {
     return provider === "custom" ? "self-hosted" : "providers";
@@ -15,16 +19,26 @@ export function inheritsFallbackEndpoint(own, fallbackMode) {
   return !!fallbackMode && own.mode === fallbackMode;
 }
 
+const MIRRORED_ROUTING_FIELDS = [
+  ["cleanupProvider", "provider"],
+  ["cleanupModel", "model"],
+  ["cleanupCloudMode", "cloudMode"],
+  ["cleanupCloudBaseUrl", "cloudBaseUrl"],
+  ["cleanupRemoteUrl", "remoteUrl"],
+  ["cleanupCustomApiKey", "customApiKey"],
+];
+
 // Fan a cleanup config out to all five LLM scopes; the four non-cleanup scopes
-// mirror only cloud routing plus the derived mode (each tab selects on its mode).
+// mirror the routing fields that are set plus the derived mode (each tab selects
+// on its mode). The endpoint and key ride along so a self-hosted or custom
+// endpoint is reachable from every scope, not just the one onboarding wrote.
 export function buildReasoningScopePatches(settings, mode) {
   const dictationCleanup = { ...settings, cleanupMode: mode };
-  // The four non-cleanup scopes mirror only the cloud routing fields that are set.
-  const routing = {
-    ...(settings.cleanupProvider !== undefined ? { provider: settings.cleanupProvider } : {}),
-    ...(settings.cleanupModel !== undefined ? { model: settings.cleanupModel } : {}),
-    ...(settings.cleanupCloudMode !== undefined ? { cloudMode: settings.cleanupCloudMode } : {}),
-  };
+  const routing = Object.fromEntries(
+    MIRRORED_ROUTING_FIELDS.filter(([cleanupKey]) => settings[cleanupKey] !== undefined).map(
+      ([cleanupKey, field]) => [field, settings[cleanupKey]]
+    )
+  );
   return {
     dictationCleanup,
     noteFormatting: { mode, ...routing },
@@ -49,9 +63,9 @@ export function buildCortiOnboardingPayloads(
     useLocalWhisper: false,
     cloudTranscriptionMode: "byok",
     cloudTranscriptionProvider: "corti",
-    cloudTranscriptionModel: transcriptionProvider?.models?.[0]?.id,
+    cloudTranscriptionModel: defaultModelOf(transcriptionProvider),
   };
-  const cortiModel = reasoningProvider?.models?.[0]?.id;
+  const cortiModel = defaultModelOf(reasoningProvider);
   const reasoning =
     environment === "eu" && hasApiKey && cortiModel
       ? {

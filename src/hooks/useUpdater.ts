@@ -1,11 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 
-interface UpdateStatus {
-  updateAvailable: boolean;
-  updateDownloaded: boolean;
-  isDevelopment: boolean;
-  updatesEnabled?: boolean;
-}
+import type { UpdateStatusResult } from "../types/electron";
 
 interface UpdateInfo {
   version?: string;
@@ -15,13 +10,12 @@ interface UpdateInfo {
 }
 
 interface UpdateState {
-  status: UpdateStatus;
+  status: UpdateStatusResult;
   info: UpdateInfo | null;
   downloadProgress: number;
   isChecking: boolean;
   isDownloading: boolean;
   isInstalling: boolean;
-  error: Error | null;
 }
 
 let globalState: UpdateState = {
@@ -29,14 +23,14 @@ let globalState: UpdateState = {
     updateAvailable: false,
     updateDownloaded: false,
     isDevelopment: false,
-    updatesEnabled: false,
+    isSupported: true,
+    policyReady: false,
   },
   info: null,
   downloadProgress: 0,
   isChecking: false,
   isDownloading: false,
   isInstalling: false,
-  error: null,
 };
 
 const stateListeners = new Set<(state: UpdateState) => void>();
@@ -52,12 +46,44 @@ function updateGlobalState(updates: Partial<UpdateState>) {
   notifyListeners();
 }
 
+// Main ends running work only once no verdict allows it, not while one is pending.
+const isBlocked = (status: UpdateStatusResult) =>
+  status.updateMode == null || status.updateMode === "it_managed";
+
 function registerEventListeners() {
   if (listenersRegistered || !window.electronAPI) {
     return;
   }
 
   listenersRegistered = true;
+
+  if (window.electronAPI.onUpdateStatusChanged) {
+    const dispose = window.electronAPI.onUpdateStatusChanged((status) => {
+      const wasBlocked = isBlocked(globalState.status);
+      const blocked = isBlocked(status);
+      updateGlobalState({
+        status,
+        ...(blocked
+          ? {
+              info: null,
+              isChecking: false,
+              isDownloading: false,
+              isInstalling: false,
+              downloadProgress: 0,
+            }
+          : {}),
+      });
+      if (wasBlocked && !blocked) {
+        window.electronAPI
+          .getUpdateInfo?.()
+          .then((info) => {
+            if (info) updateGlobalState({ info });
+          })
+          .catch(() => {});
+      }
+    });
+    if (dispose) cleanupFunctions.push(dispose);
+  }
 
   if (window.electronAPI.onUpdateAvailable) {
     const dispose = window.electronAPI.onUpdateAvailable((_event, info) => {
@@ -110,13 +136,8 @@ function registerEventListeners() {
   }
 
   if (window.electronAPI.onUpdateError) {
-    const dispose = window.electronAPI.onUpdateError((_event, error) => {
-      updateGlobalState({
-        isChecking: false,
-        isDownloading: false,
-        isInstalling: false,
-        error: error instanceof Error ? error : new Error(String(error)),
-      });
+    const dispose = window.electronAPI.onUpdateError(() => {
+      updateGlobalState({ isChecking: false, isDownloading: false, isInstalling: false });
     });
     if (dispose) cleanupFunctions.push(dispose);
   }
@@ -165,17 +186,11 @@ export function useUpdater() {
   }, []);
 
   const checkForUpdates = useCallback(async () => {
-    updateGlobalState({ isChecking: true, error: null });
+    updateGlobalState({ isChecking: true });
     try {
-      const result = await window.electronAPI.checkForUpdates();
+      return await window.electronAPI.checkForUpdates();
+    } finally {
       updateGlobalState({ isChecking: false });
-      return result;
-    } catch (error) {
-      updateGlobalState({
-        isChecking: false,
-        error: error instanceof Error ? error : new Error(String(error)),
-      });
-      throw error;
     }
   }, []);
 
@@ -184,15 +199,15 @@ export function useUpdater() {
       return { success: true, message: "Update already downloaded" };
     }
 
-    updateGlobalState({ isDownloading: true, downloadProgress: 0, error: null });
+    updateGlobalState({ isDownloading: true, downloadProgress: 0 });
     try {
       const result = await window.electronAPI.downloadUpdate();
+      if (!result.success && result.code) {
+        throw Object.assign(new Error(result.message), { code: result.code });
+      }
       return result;
     } catch (error) {
-      updateGlobalState({
-        isDownloading: false,
-        error: error instanceof Error ? error : new Error(String(error)),
-      });
+      updateGlobalState({ isDownloading: false });
       throw error;
     }
   }, [state.status.updateDownloaded]);
@@ -202,29 +217,25 @@ export function useUpdater() {
       throw new Error("No update available to install");
     }
 
-    updateGlobalState({ isInstalling: true, error: null });
+    updateGlobalState({ isInstalling: true });
     isInstallingRef.current = true;
 
     try {
-      await window.electronAPI.installUpdate();
+      const result = await window.electronAPI.installUpdate();
+      if (!result.success && result.code) {
+        throw Object.assign(new Error(result.message), { code: result.code });
+      }
 
+      // Settings raises its own "almost there" dialog when the restart stalls.
       setTimeout(() => {
         if (isInstallingRef.current) {
           isInstallingRef.current = false;
-          updateGlobalState({
-            isInstalling: false,
-            error: new Error(
-              "Install timed out. Please restart the app manually to apply the update."
-            ),
-          });
+          updateGlobalState({ isInstalling: false });
         }
       }, 10000);
     } catch (error) {
       isInstallingRef.current = false;
-      updateGlobalState({
-        isInstalling: false,
-        error: error instanceof Error ? error : new Error(String(error)),
-      });
+      updateGlobalState({ isInstalling: false });
       throw error;
     }
   }, [state.status.updateDownloaded]);
@@ -239,12 +250,6 @@ export function useUpdater() {
     }
   }, []);
 
-  const clearError = useCallback(() => {
-    if (globalState.error) {
-      updateGlobalState({ error: null });
-    }
-  }, []);
-
   return {
     status: state.status,
     info: state.info,
@@ -252,11 +257,9 @@ export function useUpdater() {
     isChecking: state.isChecking,
     isDownloading: state.isDownloading,
     isInstalling: state.isInstalling,
-    error: state.error,
     checkForUpdates,
     downloadUpdate,
     installUpdate,
     getAppVersion,
-    clearError,
   };
 }

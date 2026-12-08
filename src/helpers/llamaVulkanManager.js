@@ -1,13 +1,13 @@
 const GpuBinaryManager = require("./gpuBinaryManager");
+const { LLAMA_CPP_TAG } = require("./llamaCppRelease");
 
-// Pinned to the same build as the bundled CPU binary (download-llama-server.js).
-// Overridable via LLAMA_CPP_VERSION so GPU and CPU stay on one tested llama.cpp.
-const LLAMA_CPP_TAG = process.env.LLAMA_CPP_VERSION || "b9763";
+const BIN_SUBDIR = "llama-vulkan";
 
 class LlamaVulkanManager extends GpuBinaryManager {
   constructor() {
     super({
       name: "Vulkan llama",
+      dirName: BIN_SUBDIR,
       releaseUrl: `https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/${LLAMA_CPP_TAG}`,
       assets: {
         "win32-x64": {
@@ -37,9 +37,12 @@ class LlamaVulkanManager extends GpuBinaryManager {
   }
 
   async deleteBinary() {
+    // llama-server tries the next backend whenever this pack can't start, so
+    // leftover files never block inference; the result stays as it was
     const { deletedCount } = await this.delete();
     return { success: true, deletedCount };
   }
 }
 
 module.exports = LlamaVulkanManager;
+module.exports.BIN_SUBDIR = BIN_SUBDIR;

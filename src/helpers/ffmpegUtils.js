@@ -1,6 +1,5 @@
 const { spawn } = require("child_process");
 const fs = require("fs");
-const os = require("os");
 const path = require("path");
 const debugLogger = require("./debugLogger");
 const { createAbortError } = require("./abortError");
@@ -110,10 +109,15 @@ function isWavFormat(buffer) {
   );
 }
 
-function convertToWav(inputPath, outputPath, options = {}) {
-  const { sampleRate = 16000, channels = 1 } = options;
-
+// Shared spawn/abort/exit handling for the one-shot conversions below. Resolves
+// once ffmpeg exits cleanly and has written a non-empty output file.
+function runFFmpegConversion(args, outputPath, { signal } = {}) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(createAbortError());
+      return;
+    }
+
     const ffmpegPath = getFFmpegPath();
     if (!ffmpegPath) {
       reject(
@@ -124,42 +128,36 @@ function convertToWav(inputPath, outputPath, options = {}) {
       return;
     }
 
-    const args = [
-      "-i",
-      inputPath,
-      "-ar",
-      String(sampleRate),
-      "-ac",
-      String(channels),
-      "-c:a",
-      "pcm_s16le",
-      "-y", // Overwrite output file
-      outputPath,
-    ];
-
-    debugLogger.debug("Converting audio with FFmpeg", {
-      input: inputPath,
-      output: outputPath,
-      sampleRate,
-      channels,
-    });
-
-    const proc = spawn(ffmpegPath, args, {
+    const proc = spawn(ffmpegPath, [...args, "-y", outputPath], {
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     });
 
     let stderr = "";
 
+    const onAbort = () => {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // an uncaught throw here would escape the abort dispatch
+      }
+      reject(createAbortError());
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
     proc.stderr.on("data", (data) => {
       stderr += data.toString();
     });
 
     proc.on("error", (error) => {
+      signal?.removeEventListener("abort", onAbort);
+      if (signal?.aborted) return;
       reject(new Error(`FFmpeg process error: ${error.message}`));
     });
 
     proc.on("close", (code) => {
+      signal?.removeEventListener("abort", onAbort);
+      if (signal?.aborted) return;
       if (code !== 0) {
         const stderrPreview = stderr.slice(-500).trim();
         debugLogger.debug("FFmpeg conversion failed", { code, stderr: stderrPreview });
@@ -176,7 +174,11 @@ function convertToWav(inputPath, outputPath, options = {}) {
 
       const stats = fs.statSync(outputPath);
       if (stats.size === 0) {
-        reject(new Error("FFmpeg conversion produced empty output file"));
+        reject(
+          Object.assign(new Error("FFmpeg conversion produced empty output file"), {
+            code: "FFMPEG_EMPTY_OUTPUT",
+          })
+        );
         return;
       }
 
@@ -184,6 +186,151 @@ function convertToWav(inputPath, outputPath, options = {}) {
       resolve();
     });
   });
+}
+
+// Exact sample counts for duration-limited STT requests, including headerless WebM.
+function convertToPcm16(inputPath, outputPath, options = {}) {
+  return runFFmpegConversion(
+    // Only self-contained media: a playlist disguised as audio must never load another file.
+    [
+      "-protocol_whitelist",
+      "file",
+      "-format_whitelist",
+      "wav,w64,mp3,aac,ac3,aiff,au,ogg,flac,wv,ape,mov,matroska,webm,amr,asf,caf,avi,mpeg,mpegts",
+      "-i",
+      inputPath,
+      // Use the default audio track, as convertToWav does for speaker detection.
+      "-vn",
+      "-ar",
+      "16000",
+      "-ac",
+      "1",
+      "-f",
+      "s16le",
+    ],
+    outputPath,
+    options
+  );
+}
+
+function convertToWav(inputPath, outputPath, options = {}) {
+  const { sampleRate = 16000, channels = 1, signal } = options;
+
+  debugLogger.debug("Converting audio with FFmpeg", {
+    input: inputPath,
+    output: outputPath,
+    sampleRate,
+    channels,
+  });
+
+  return runFFmpegConversion(
+    ["-i", inputPath, "-ar", String(sampleRate), "-ac", String(channels), "-c:a", "pcm_s16le"],
+    outputPath,
+    { signal }
+  );
+}
+
+// Mono 16 kHz MP3 with any video stream dropped: the same shape as the cloud
+// chunks, accepted by every provider, and small enough for their upload caps.
+function convertToMp3(inputPath, outputPath, options = {}) {
+  const { audioBitrate = "64k", minimumDurationSeconds, signal } = options;
+
+  debugLogger.debug("Re-encoding audio to MP3 with FFmpeg", {
+    input: inputPath,
+    output: outputPath,
+    audioBitrate,
+  });
+
+  return runFFmpegConversion(
+    [
+      "-i",
+      inputPath,
+      "-vn",
+      ...(minimumDurationSeconds ? ["-af", `apad=whole_dur=${minimumDurationSeconds}`] : []),
+      "-c:a",
+      "libmp3lame",
+      "-b:a",
+      audioBitrate,
+      "-ar",
+      "16000",
+      "-ac",
+      "1",
+    ],
+    outputPath,
+    { signal }
+  );
+}
+
+// AAC in an MP4 container, mono 16 kHz at 32 kbps: about 4 KB per second, so a
+// two-hour recording fits well inside a 50 MB encoded request body.
+function convertToM4a(inputPath, outputPath, options = {}) {
+  const { audioBitrate = "32k", signal } = options;
+
+  debugLogger.debug("Re-encoding audio to AAC m4a with FFmpeg", {
+    input: inputPath,
+    output: outputPath,
+    audioBitrate,
+  });
+
+  return runFFmpegConversion(
+    [
+      "-i",
+      inputPath,
+      "-vn",
+      "-c:a",
+      "aac",
+      "-b:a",
+      audioBitrate,
+      "-ar",
+      "16000",
+      "-ac",
+      "1",
+      "-f",
+      "mp4",
+    ],
+    outputPath,
+    { signal }
+  );
+}
+
+let reencodeSequence = 0;
+
+// Buffer in, buffer out. Path-based converters work on files, so retry/fallback
+// paths that hold recordings in memory share one private temp-file lifecycle.
+async function convertBufferWithTempFiles(audioBuffer, extension, convert) {
+  const { getSafeTempDir } = require("./safeTempDir");
+  const tempDir = getSafeTempDir();
+  // process.pid is constant within a process and Date.now() only has
+  // millisecond resolution, so concurrent conversions need a sequence suffix.
+  const stamp = `${Date.now()}-${process.pid}-${++reencodeSequence}`;
+  const inputPath = path.join(tempDir, `ow-reencode-${stamp}.input`);
+  const outputPath = path.join(tempDir, `ow-reencode-${stamp}.${extension}`);
+
+  try {
+    fs.writeFileSync(inputPath, audioBuffer, { mode: 0o600 });
+    await convert(inputPath, outputPath);
+    return fs.readFileSync(outputPath);
+  } finally {
+    for (const filePath of [inputPath, outputPath]) {
+      try {
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      } catch {
+        // A stale temp file should not hide the transcription result or error.
+      }
+    }
+  }
+}
+
+function convertBufferToWav(audioBuffer, options = {}) {
+  return convertBufferWithTempFiles(audioBuffer, "wav", (inputPath, outputPath) =>
+    convertToWav(inputPath, outputPath, { sampleRate: 16000, channels: 1, ...options })
+  );
+}
+
+function convertBufferToM4a(audioBuffer, options = {}) {
+  return convertBufferWithTempFiles(audioBuffer, "m4a", (inputPath, outputPath) =>
+    convertToM4a(inputPath, outputPath, options)
+  );
 }
 
 function parseWavFormat(wavBuffer) {
@@ -196,16 +343,29 @@ function parseWavFormat(wavBuffer) {
 
     if (chunkId === "fmt ") {
       return {
+        audioFormat: wavBuffer.readUInt16LE(offset + 8),
         channels: wavBuffer.readUInt16LE(offset + 10),
         sampleRate: wavBuffer.readUInt32LE(offset + 12),
         bitsPerSample: wavBuffer.readUInt16LE(offset + 22),
       };
     }
 
-    offset += 8 + chunkSize;
+    // RIFF chunks are word-aligned; chunkSize excludes the padding byte.
+    offset += 8 + chunkSize + (chunkSize % 2);
   }
 
   return null;
+}
+
+// Local engines take 16 kHz mono PCM16 WAV as-is; anything else goes through FFmpeg.
+function isPcm16Mono16kWav(buffer) {
+  const format = parseWavFormat(buffer);
+  return (
+    format?.audioFormat === 1 &&
+    format.channels === 1 &&
+    format.sampleRate === 16000 &&
+    format.bitsPerSample === 16
+  );
 }
 
 function wavToFloat32Samples(wavBuffer) {
@@ -231,7 +391,8 @@ function wavToFloat32Samples(wavBuffer) {
       break;
     }
 
-    offset += 8 + chunkSize;
+    // RIFF chunks are word-aligned; chunkSize excludes the padding byte.
+    offset += 8 + chunkSize + (chunkSize % 2);
   }
 
   if (dataOffset < 0) {
@@ -266,8 +427,19 @@ function computeFloat32RMS(float32Buffer) {
   return Math.sqrt(sumSquares / numSamples);
 }
 
+function parseFfmpegDuration(stderr) {
+  const match = stderr?.match(/Duration:\s*(\d+):([0-5]\d):([0-5]\d(?:\.\d+)?)/);
+  if (!match) return null;
+  return Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
+}
+
 function splitAudioFile(inputPath, outputDir, options = {}) {
-  const { segmentDuration = 600, audioBitrate = "128k", signal } = options;
+  // audioOnly drops any video track and the file's tags. Without it ffmpeg
+  // keeps the video stream, turns every frame into a PNG and embeds one in the
+  // first piece, which costs minutes on a long screen recording, and copies the
+  // tags (titles, comments, a phone video's location) into every piece. Off by
+  // default so the Cloud upload path keeps its current behaviour.
+  const { segmentDuration = 600, audioBitrate = "128k", signal, audioOnly = false } = options;
 
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -286,6 +458,7 @@ function splitAudioFile(inputPath, outputDir, options = {}) {
     const args = [
       "-i",
       inputPath,
+      ...(audioOnly ? ["-vn", "-map_metadata", "-1"] : []),
       "-f",
       "segment",
       "-segment_time",
@@ -363,8 +536,9 @@ function splitAudioFile(inputPath, outputDir, options = {}) {
         return;
       }
 
-      debugLogger.debug("FFmpeg split complete", { chunkCount: chunks.length });
-      resolve(chunks);
+      const durationSeconds = parseFfmpegDuration(stderr);
+      debugLogger.debug("FFmpeg split complete", { chunkCount: chunks.length, durationSeconds });
+      resolve({ chunkPaths: chunks, durationSeconds });
     });
   });
 }
@@ -378,7 +552,8 @@ async function mergeAudioSegments(segments) {
   const ffmpegPath = getFFmpegPath();
   if (!ffmpegPath) throw new Error("FFmpeg not found - required for audio segment recovery");
 
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "openwhispr-audio-merge-"));
+  const { getSafeTempDir } = require("./safeTempDir");
+  const tempDir = fs.mkdtempSync(path.join(getSafeTempDir(), "openwhispr-audio-merge-"));
   const outputPath = path.join(tempDir, "merged.webm");
   try {
     const inputPaths = segments.map((segment, index) => {
@@ -389,7 +564,7 @@ async function mergeAudioSegments(segments) {
           ? "m4a"
           : "webm";
       const inputPath = path.join(tempDir, `segment-${index}.${extension}`);
-      fs.writeFileSync(inputPath, Buffer.from(segment.buffer));
+      fs.writeFileSync(inputPath, Buffer.from(segment.buffer), { mode: 0o600 });
       return inputPath;
     });
 
@@ -450,8 +625,15 @@ module.exports = {
   getFFmpegPath,
   isWavFormat,
   parseWavFormat,
+  isPcm16Mono16kWav,
   convertToWav,
+  convertToPcm16,
+  convertBufferToWav,
+  convertToMp3,
+  convertToM4a,
+  convertBufferToM4a,
   splitAudioFile,
+  parseFfmpegDuration,
   wavToFloat32Samples,
   computeFloat32RMS,
   mergeAudioSegments,

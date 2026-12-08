@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { Network } from "lucide-react";
+import { Network } from "@/components/icons";
 import { InferenceModeSelector } from "@/components/ui/SettingsSection";
 import type { InferenceModeOption } from "@/components/ui/SettingsSection";
 import type { InferenceMode } from "@/types/electron";

@@ -1,5 +1,10 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo } from "react";
+import { useStore } from "zustand";
+import type { SettingsNavigationStore } from "../stores/settingsNavigationStore";
 import { useTranslation } from "react-i18next";
+import { useShallow } from "zustand/react/shallow";
+import { usePolicyStore } from "../stores/policyStore";
+import { useWorkspaceStore } from "../stores/workspaceStore";
 import {
   Sliders,
   Mic,
@@ -9,195 +14,181 @@ import {
   Keyboard,
   CreditCard,
   Shield,
+  ShieldCheck,
   Users,
-} from "lucide-react";
+  SquareSparkle,
+  Settings,
+  Key,
+  Office,
+  HelpCircle,
+} from "./icons";
 import SidebarModal, { type SidebarItem } from "./ui/SidebarModal";
-import SettingsPage, { SettingsSectionType } from "./SettingsPage";
+import SettingsPage from "./SettingsPage";
+import WorkspaceSwitcher from "./WorkspaceSwitcher";
+import { usePlansBillingRequest } from "./settings/billing/usePlansBillingRequest";
 import { useAuth } from "../hooks/useAuth";
+import { workspaceCan } from "../lib/capabilities";
+import { settingsWorkspace } from "../lib/workspaceSwitcher";
+import {
+  buildSettingsNav,
+  resolveSettingsSection,
+  type SettingsSectionType,
+} from "../lib/settingsNav";
 import { BRAND } from "@brand/config/brand";
 import OxeegenMark from "@brand/components/ui/OxeegenMark";
 import { onOpenApiKey } from "@brand/utils/settingsNav";
+import {
+  brandSettingsNav,
+  brandSettingsSidebarOverrides,
+} from "@brand/components/settings/brandSettingsNav";
 
 export type { SettingsSectionType };
 
-// The old AI Models sidebar had four items (transcription, meetings,
-// intelligence, agentMode) — they now collapse into two: speechToText + llms.
-// Legacy deep-links land on the matching sub-tab via LEGACY_SUB_TAB.
-const SECTION_ALIASES: Record<string, SettingsSectionType> = {
-  aiModels: "llms",
-  agentConfig: "llms",
-  agentMode: "llms",
-  intelligence: "llms",
-  meetings: "llms",
-  prompts: "llms",
-  transcription: "speechToText",
-  uploadTranscription: "speechToText",
-  softwareUpdates: "system",
-  privacy: "privacyData",
-  permissions: "privacyData",
-  developer: "system",
-};
-
-const LEGACY_SUB_TAB: Record<string, string> = {
-  transcription: "dictation",
-  uploadTranscription: "upload",
-  meetings: "noteFormatting",
-  intelligence: "dictationCleanup",
-  agentMode: "chatIntelligence",
-  agentConfig: "chatIntelligence",
-  aiModels: "dictationCleanup",
-  prompts: "dictationCleanup",
+const SECTION_ICONS: Record<SettingsSectionType, React.ComponentType<{ className?: string }>> = {
+  account: UserCircle,
+  general: Sliders,
+  toneStyle: SquareSparkle,
+  hotkeys: Keyboard,
+  plansBilling: CreditCard,
+  workspaceGeneral: Settings,
+  workspacePeople: Users,
+  workspaceTeamspaces: Office,
+  workspaceDeveloper: Key,
+  speechToText: Mic,
+  llms: Brain,
+  privacyData: Shield,
+  system: Wrench,
+  help: HelpCircle,
+  apiKey: OxeegenMark,
 };
 
 interface SettingsModalProps {
-  open: boolean;
+  navigation: SettingsNavigationStore;
   onOpenChange: (open: boolean) => void;
-  initialSection?: string;
 }
 
-export default function SettingsModal({ open, onOpenChange, initialSection }: SettingsModalProps) {
+export default function SettingsModal({
+  navigation,
+  onOpenChange,
+}: SettingsModalProps): React.ReactElement | null {
+  const requestedSection = useStore(navigation, (state) => state.section);
+  const requestedSubTab = useStore(navigation, (state) => state.requestedSubTab);
+  const speechTab = useStore(navigation, (state) => state.speechTab);
+  const llmTab = useStore(navigation, (state) => state.llmTab);
+  const selectSpeechTab = useStore(navigation, (state) => state.selectSpeechTab);
+  const selectLlmTab = useStore(navigation, (state) => state.selectLlmTab);
+  const openSettings = useStore(navigation, (state) => state.openSettings);
+  // Takes the user to a teamspace in Notes; the control panel closes Settings.
+  const onOpenTeamspace = useStore(navigation, (state) => state.openTeamspace) ?? undefined;
   const { t } = useTranslation();
   const { isSignedIn } = useAuth();
-  const sidebarItems: SidebarItem<SettingsSectionType>[] = useMemo(() => {
-    const items: SidebarItem<SettingsSectionType>[] = [
-      {
-        id: "account",
-        label: t("settingsModal.sections.account.label"),
-        icon: UserCircle,
-        description: t("settingsModal.sections.account.description"),
-        group: t("settingsModal.groups.account"),
-      },
-      {
-        id: "plansBilling",
-        label: t("settingsModal.sections.plansBilling.label"),
-        icon: CreditCard,
-        description: t("settingsModal.sections.plansBilling.description"),
-        group: t("settingsModal.groups.account"),
-      },
-      {
-        id: "workspace" as const,
-        label: t("settingsModal.sections.workspace.label"),
-        icon: Users,
-        description: t("settingsModal.sections.workspace.description"),
-        group: t("settingsModal.groups.account"),
-      },
-      {
-        id: "general",
-        label: t("settingsModal.sections.general.label"),
-        icon: Sliders,
-        description: t("settingsModal.sections.general.description"),
-        group: t("settingsModal.groups.app"),
-      },
-      {
-        id: "hotkeys",
-        label: t("settingsModal.sections.hotkeys.label"),
-        icon: Keyboard,
-        description: t("settingsModal.sections.hotkeys.description"),
-        group: t("settingsModal.groups.app"),
-      },
-      {
-        id: "speechToText",
-        label: t("settingsModal.sections.speechToText.label"),
-        icon: Mic,
-        description: t("settingsModal.sections.speechToText.description"),
-        group: t("settingsModal.groups.aiModels"),
-      },
-      {
-        id: "llms",
-        label: t("settingsModal.sections.llms.label"),
-        icon: Brain,
-        description: t("settingsModal.sections.llms.description"),
-        group: t("settingsModal.groups.aiModels"),
-      },
-      ...(!BRAND.showAccount
-        ? [
-            {
-              id: "apiKey" as const,
-              label: `${BRAND.modelBrandName} ${t("common.apiKey")}`,
-              icon: OxeegenMark,
-              description: t("brand.apiKey.sidebarDesc", {
-                defaultValue: `${BRAND.modelBrandName} API key`,
-              }),
-              group: t("settingsModal.groups.aiModels"),
-            },
-          ]
-        : []),
-      {
-        id: "privacyData",
-        label: BRAND.showAccount
-          ? t("settingsModal.sections.privacyData.label")
-          : t("settingsModal.sections.data.label", { defaultValue: "Data" }),
-        icon: Shield,
-        description: BRAND.showAccount
-          ? t("settingsModal.sections.privacyData.description")
-          : t("settingsModal.sections.data.description", { defaultValue: "Permissions & data" }),
-        group: t("settingsModal.groups.system"),
-      },
-      {
-        id: "system",
-        label: t("settingsModal.sections.system.label"),
-        icon: Wrench,
-        description: t("settingsModal.sections.system.description"),
-        group: t("settingsModal.groups.system"),
-      },
-    ];
-    // In account-less brand mode, drop every account/billing/workspace entry.
-    const withoutAccount = BRAND.showAccount
-      ? items
-      : items.filter((item) => !["account", "plansBilling", "workspace"].includes(item.id));
-    return isSignedIn ? withoutAccount : withoutAccount.filter((item) => item.id !== "workspace");
-  }, [t, isSignedIn]);
-
-  const resolveSection = (section: string | undefined): SettingsSectionType => {
-    if (!section) return BRAND.showAccount ? "account" : "general";
-    return (SECTION_ALIASES[section] ?? section) as SettingsSectionType;
-  };
-
-  const [activeSection, setActiveSection] = React.useState<SettingsSectionType>(() =>
-    resolveSection(initialSection)
+  const policyManaged = usePolicyStore((s) => s.managed);
+  const deviceManaged = usePolicyStore((s) => s.deviceManaged);
+  const workspaceManaged = usePolicyStore((s) => s.workspaceManaged);
+  const localOnly = usePolicyStore((s) => s.localOnly);
+  const { workspaces, activeWorkspaceId, workspacesLoaded } = useWorkspaceStore(
+    useShallow((s) => ({
+      workspaces: s.workspaces,
+      activeWorkspaceId: s.activeWorkspaceId,
+      workspacesLoaded: s.loaded,
+    }))
   );
-  const [initialSubTab, setInitialSubTab] = useState<string | undefined>(() =>
-    initialSection ? LEGACY_SUB_TAB[initialSection] : undefined
+  const activeWorkspace = settingsWorkspace(workspaces, activeWorkspaceId);
+  const hasWorkspace = activeWorkspace !== null;
+  const canManageSettings = activeWorkspace
+    ? workspaceCan(activeWorkspace, "manage_settings")
+    : false;
+  const signedIn = Boolean(isSignedIn);
+
+  const nav = useMemo(
+    () =>
+      brandSettingsNav(
+        buildSettingsNav({ isSignedIn: signedIn, hasWorkspace, canManageSettings })
+      ),
+    [signedIn, hasWorkspace, canManageSettings]
   );
-  const [prevOpen, setPrevOpen] = useState(open);
+  // Until the workspace list loads, which workspace pages exist is unknown; a deep link to one
+  // waits for the list rather than falling back to General.
+  const navKnown = !signedIn || workspacesLoaded;
 
-  if (open && !prevOpen && initialSection) {
-    setPrevOpen(open);
-    setActiveSection(resolveSection(initialSection));
-    setInitialSubTab(LEGACY_SUB_TAB[initialSection]);
-  } else if (open !== prevOpen) {
-    setPrevOpen(open);
-    if (!open) setInitialSubTab(undefined);
-  }
+  const sidebarItems: SidebarItem<SettingsSectionType>[] = useMemo(
+    () =>
+      nav.map(({ id, group }) => ({
+        id,
+        label: t(`settingsModal.sections.${id}.label`),
+        icon: SECTION_ICONS[id],
+        description: t(`settingsModal.sections.${id}.description`),
+        group: t(`settingsModal.groups.${group}`),
+        ...brandSettingsSidebarOverrides(id, group, t),
+      })),
+    [nav, t]
+  );
 
-  const handleSectionChange = (section: SettingsSectionType) => {
-    setActiveSection(section);
-    setInitialSubTab(undefined);
-  };
+  const [billingRequest, setBillingRequest] = usePlansBillingRequest(navigation);
 
-  // Brand: a provider health badge ("Key missing") can request jumping to the
-  // Oxeegen API Key screen (the panel then highlights the right region field).
-  React.useEffect(() => {
+  // The open section can disappear (manage_settings revoked, the last workspace left or
+  // deleted, signed out); land on the nearest page that still exists.
+  // A fallback the nav doesn't offer (account-less builds have no Account page)
+  // lands on General instead.
+  const availableSection = (section: SettingsSectionType): SettingsSectionType =>
+    nav.some((entry) => entry.id === section) ? section : "general";
+  const activeSection =
+    requestedSection && navKnown && !nav.some((entry) => entry.id === requestedSection)
+      ? availableSection(resolveSettingsSection(requestedSection, nav))
+      : requestedSection;
+  useEffect(() => {
+    if (!activeSection || activeSection === requestedSection) return;
+    openSettings(activeSection);
+  }, [activeSection, requestedSection, openSettings]);
+
+  // Brand: a provider health badge ("Key missing") can jump to the Oxeegen API
+  // Key screen (the panel then highlights the right region field).
+  useEffect(() => {
     if (BRAND.showAccount) return;
-    return onOpenApiKey(() => {
-      setActiveSection("apiKey");
-      setInitialSubTab(undefined);
-    });
-  }, []);
+    return onOpenApiKey(() => openSettings("apiKey"));
+  }, [openSettings]);
+
+  const handleSectionChange = (section: SettingsSectionType, subTab?: string): void => {
+    if (section !== requestedSection || subTab !== undefined) openSettings(section, subTab);
+  };
+
+  if (!activeSection) return null;
 
   return (
     <SidebarModal<SettingsSectionType>
-      open={open}
+      open
       onOpenChange={onOpenChange}
       title={t("settingsModal.title")}
       sidebarItems={sidebarItems}
       activeSection={activeSection}
       onSectionChange={handleSectionChange}
+      header={signedIn ? <WorkspaceSwitcher placement="settings" /> : undefined}
+      compactHeader={signedIn ? <WorkspaceSwitcher placement="settings" compact /> : undefined}
+      notice={
+        policyManaged
+          ? {
+              icon: <ShieldCheck className="h-3.5 w-3.5 shrink-0" />,
+              label: deviceManaged
+                ? t(workspaceManaged ? "common.managedDeviceAndWorkspace" : "common.managedDevice")
+                : t("settingsModal.managedAccount"),
+              description: localOnly
+                ? t("common.deviceLocalOnly")
+                : t("settingsModal.managedByOrg"),
+            }
+          : undefined
+      }
     >
       <SettingsPage
         activeSection={activeSection}
         onNavigateToSection={handleSectionChange}
-        initialSubTab={initialSubTab}
+        initialSubTab={requestedSubTab ?? undefined}
+        speechTab={speechTab ?? undefined}
+        onSpeechTabChange={selectSpeechTab}
+        llmTab={llmTab ?? undefined}
+        onLlmTabChange={selectLlmTab}
+        onOpenTeamspace={onOpenTeamspace}
+        billingRequest={billingRequest}
+        onBillingRequestChange={setBillingRequest}
       />
     </SidebarModal>
   );

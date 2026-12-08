@@ -3,16 +3,16 @@ name: Build Windows Fast Paste
 on:
   push:
     paths:
-      - 'resources/windows-fast-paste.c'
-      - '.github/workflows/build-windows-fast-paste.yml'
+      - "resources/windows-fast-paste.c"
+      - ".github/workflows/build-windows-fast-paste.yml"
     branches:
       - main
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version tag (e.g., 1.0.0)'
+        description: "Version tag (e.g., 1.0.0)"
         required: false
-        default: '1.0.0'
+        default: "2.0.0"
         type: string
 
 permissions:
@@ -22,10 +22,10 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup MSVC
-        uses: microsoft/setup-msbuild@v2
+        uses: microsoft/setup-msbuild@v3
 
       - name: Setup MSVC environment
         uses: ilammy/msvc-dev-cmd@v1
@@ -40,6 +40,13 @@ jobs:
           if (Test-Path "windows-fast-paste.exe") {
             Write-Host "Binary built successfully"
             Get-Item "windows-fast-paste.exe" | Select-Object Name, Length
+            $capabilities = & .\windows-fast-paste.exe --capabilities
+            foreach ($capability in "selection-copy-v1", "media-key-v1") {
+              if ($capabilities -notmatch $capability) {
+                Write-Error "Binary does not advertise $capability"
+                exit 1
+              }
+            }
           } else {
             Write-Error "Binary not found"
             exit 1
@@ -52,21 +59,21 @@ jobs:
         shell: pwsh
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-fast-paste
           path: windows-fast-paste-win32-x64.zip
 
       - name: Create or update release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
-          tag_name: windows-fast-paste-v${{ inputs.version || '1.0.0' }}
-          name: Windows Fast Paste v${{ inputs.version || '1.0.0' }}
+          tag_name: windows-fast-paste-v${{ inputs.version || '2.0.0' }}
+          name: Windows Fast Paste v${{ inputs.version || '2.0.0' }}
           body: |
-            Prebuilt Windows fast-paste binary for clipboard paste operations.
+            Prebuilt Windows fast-paste binary for clipboard paste, selection-copy and media-key operations.
 
-            Uses Win32 SendInput API with automatic terminal detection
-            (Ctrl+V for normal apps, Ctrl+Shift+V for terminals).
+            Uses Win32 SendInput API with automatic terminal detection for
+            paste (Ctrl+V/Ctrl+Shift+V) and copy (Ctrl+C/Ctrl+Shift+C).
           files: windows-fast-paste-win32-x64.zip
           make_latest: false
         env:

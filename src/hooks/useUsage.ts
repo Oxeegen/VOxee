@@ -1,36 +1,51 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { prepareAffiliateCheckout } from "../stores/affiliateStore";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useAuth } from "./useAuth";
-import { CACHE_CONFIG } from "../config/constants";
 import { withSessionRefresh } from "../lib/auth";
-import { writeIsSubscribed } from "../lib/subscriptionFlag";
+import { getValidatedAuthGeneration, hasValidatedAuthContext } from "../lib/authRequestContext";
+import { UNCONFIRMED_SESSION_CODE } from "../lib/billingPortalError";
+import {
+  getUsageState,
+  isPastDueUsage,
+  loadUsage,
+  retryUsage,
+  setUsageAccount,
+  storeBillingOf,
+  subscribeUsage,
+  watchForUpgrade,
+  type MeetingUsage,
+  type StoreBilling,
+  type UsageResponse,
+  type UsageState,
+  type WorkspaceScope,
+} from "../lib/usageStore";
 
-interface UsageData {
-  wordsUsed: number;
-  wordsRemaining: number;
-  limit: number;
+export interface UseUsageResult {
+  /** Entitlement is only known when this is `"success"`. Gate billing UI on it. */
+  status: UsageState["status"];
+  isRefreshing: boolean;
+  isRetrying: boolean;
+  error: string | null;
+  retry: () => Promise<void>;
+  refetch: () => Promise<void>;
+  /** `null` while the entitlement is unknown — never assume free. */
+  hasPaidAccess: boolean | null;
+  /**
+   * `hasPaidAccess` with the unknown case resolved in the account's favour, for
+   * gates where locking out a payer costs more than briefly over-granting
+   * (the server stays authoritative).
+   */
+  hasPaidAccessOptimistic: boolean;
   plan: string;
-  status: string;
-  isSubscribed: boolean;
-  isTrial: boolean;
-  trialDaysLeft: number | null;
-  currentPeriodEnd: string | null;
-  billingInterval: "monthly" | "annual" | null;
-  resetAt: string;
-  entitlementSources: {
-    personal: boolean;
-    workspaceIds: string[];
-  };
-}
-
-interface UseUsageResult {
-  plan: string;
-  status: string;
+  subscriptionStatus: string | null;
   isPastDue: boolean;
   wordsUsed: number;
   wordsRemaining: number;
   limit: number;
   isSubscribed: boolean;
   isPersonallySubscribed: boolean;
+  /** Set when the plan was bought in the mobile app; manage it in the store, never through Stripe. */
+  storeBilling: StoreBilling | null;
   entitledWorkspaceIds: string[];
   isTrial: boolean;
   trialDaysLeft: number | null;
@@ -39,20 +54,27 @@ interface UseUsageResult {
   isOverLimit: boolean;
   isApproachingLimit: boolean;
   resetAt: string | null;
-  isLoading: boolean;
-  hasLoaded: boolean;
-  error: string | null;
+  /** Cloud meeting transcription this month; `null` while unknown or from an older API. */
+  meeting: MeetingUsage | null;
+  /**
+   * The workspace the plan and limits describe (main asks in the active workspace); `null` when
+   * the request named none or the API predates it, and the plan is account-wide.
+   */
+  workspaceScope: WorkspaceScope | null;
+  /** Any Stripe action — checkout, switch-plan or portal — is in flight; they share one guard. */
   checkoutLoading: boolean;
-  refetch: () => Promise<void>;
   openCheckout: (opts?: {
     plan?: "monthly" | "annual";
     tier?: "pro" | "business";
-  }) => Promise<{ success: boolean; error?: string }>;
-  openBillingPortal: () => Promise<{ success: boolean; error?: string }>;
+  }) => Promise<{ success: boolean; error?: string; code?: string }>;
+  openBillingPortal: (
+    onReturn?: () => void,
+    signal?: AbortSignal
+  ) => Promise<{ success: boolean; error?: string; code?: string }>;
   switchPlan: (opts: {
     plan: "monthly" | "annual";
     tier: "pro" | "business";
-  }) => Promise<{ success: boolean; alreadyOnPlan?: boolean; error?: string }>;
+  }) => Promise<{ success: boolean; alreadyOnPlan?: boolean; error?: string; code?: string }>;
   previewSwitchPlan: (opts: { plan: "monthly" | "annual"; tier: "pro" | "business" }) => Promise<{
     success: boolean;
     immediateAmount?: number;
@@ -64,107 +86,60 @@ interface UseUsageResult {
     nextBillingDate?: string;
     alreadyOnPlan?: boolean;
     error?: string;
+    code?: string;
   }>;
 }
 
-const USAGE_CACHE_TTL = CACHE_CONFIG.API_KEY_TTL; // 1 hour
-const PAID_PLANS = new Set(["pro", "business", "enterprise"]);
+// Main sends billing requests with the stored bearer as is, so only a
+// validated session may make them (not one shown offline).
+const UNCONFIRMED_SESSION = { success: false, code: UNCONFIRMED_SESSION_CODE } as const;
+
+async function fetchUsageResponse(): Promise<UsageResponse> {
+  const cloudUsage = window.electronAPI?.cloudUsage;
+  if (!cloudUsage) throw new Error("App not ready");
+  return withSessionRefresh(async () => {
+    const result = await cloudUsage();
+    if (!result.success) {
+      const error: Error & { code?: string } = new Error(result.error || "Failed to fetch usage");
+      error.code = result.code;
+      throw error;
+    }
+    return result;
+  });
+}
 
 export function useUsage(): UseUsageResult | null {
-  const { isSignedIn, isLoaded } = useAuth();
-  const [data, setData] = useState<UsageData | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
-  const [hasLoaded, setHasLoaded] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const { isSignedIn, isLoaded, user } = useAuth();
+  const snapshot = useSyncExternalStore(subscribeUsage, getUsageState);
   const [checkoutLoading, setCheckoutLoading] = useState(false);
   const checkoutInFlightRef = useRef(false);
-  const lastFetchRef = useRef<number>(0);
+  const checkoutReturnGeneration = useRef<number | null>(null);
 
-  const fetchUsage = useCallback(async () => {
-    if (!window.electronAPI?.cloudUsage) return;
-
-    setIsLoading(true);
-    setError(null);
-
-    try {
-      await withSessionRefresh(async () => {
-        const result = await window.electronAPI.cloudUsage();
-        if (result.success) {
-          setData({
-            wordsUsed: result.wordsUsed ?? 0,
-            wordsRemaining: result.wordsRemaining ?? 0,
-            limit: result.limit ?? 2000,
-            plan: result.plan ?? "free",
-            status: result.status ?? "active",
-            isSubscribed: result.isSubscribed ?? false,
-            isTrial: result.isTrial ?? false,
-            trialDaysLeft: result.trialDaysLeft ?? null,
-            currentPeriodEnd: result.currentPeriodEnd ?? null,
-            billingInterval: result.billingInterval ?? null,
-            resetAt: result.resetAt ?? "rolling",
-            entitlementSources: result.entitlementSources ?? {
-              personal:
-                result.isTrial === true ||
-                (PAID_PLANS.has(result.plan ?? "free") &&
-                  ["active", "trialing"].includes(result.status ?? "active")),
-              workspaceIds: [],
-            },
-          });
-          lastFetchRef.current = Date.now();
-          writeIsSubscribed(result.isSubscribed ?? false);
-        } else {
-          const error: any = new Error(result.error || "Failed to fetch usage");
-          error.code = result.code;
-          throw error;
-        }
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to fetch usage");
-    } finally {
-      setIsLoading(false);
-      setHasLoaded(true);
-    }
-  }, []);
-
-  const pendingRefetchRef = useRef(false);
+  const accountId = isSignedIn ? (user?.id ?? null) : null;
+  const state = snapshot.accountId === accountId ? snapshot : null;
 
   useEffect(() => {
-    if (!isLoaded || !isSignedIn) {
-      lastFetchRef.current = 0;
-      setData(null);
-      return;
-    }
+    if (!isLoaded) return;
+    setUsageAccount(accountId);
+  }, [isLoaded, accountId]);
 
-    const shouldFetch = Date.now() - lastFetchRef.current > USAGE_CACHE_TTL;
-    if (shouldFetch) {
-      fetchUsage();
-    } else {
-      setIsLoading(false);
-      setHasLoaded(true);
-    }
+  useEffect(() => {
+    if (!isLoaded || !accountId) return;
+
+    void loadUsage(fetchUsageResponse);
 
     const handleFocus = () => {
-      if (pendingRefetchRef.current) {
-        pendingRefetchRef.current = false;
-        lastFetchRef.current = 0;
-        fetchUsage();
+      const generation = checkoutReturnGeneration.current;
+      checkoutReturnGeneration.current = null;
+      if (generation !== null && generation === getValidatedAuthGeneration()) {
+        void loadUsage(fetchUsageResponse, { force: true });
       }
     };
     const handleUsageChanged = () => {
-      lastFetchRef.current = 0;
-      fetchUsage();
+      void loadUsage(fetchUsageResponse, { force: true });
     };
-    const handleUpgradeSuccess = async () => {
-      lastFetchRef.current = 0;
-      await fetchUsage();
-      // Retry if webhook hasn't updated DB yet
-      for (let i = 0; i < 3; i++) {
-        const result = await window.electronAPI.cloudUsage();
-        if (result.success && result.isSubscribed) break;
-        await new Promise((r) => setTimeout(r, 2000 * (i + 1)));
-        lastFetchRef.current = 0;
-        await fetchUsage();
-      }
+    const handleUpgradeSuccess = () => {
+      void watchForUpgrade(fetchUsageResponse);
     };
     window.addEventListener("focus", handleFocus);
     window.addEventListener("usage-changed", handleUsageChanged);
@@ -174,7 +149,10 @@ export function useUsage(): UseUsageResult | null {
       window.removeEventListener("usage-changed", handleUsageChanged);
       window.removeEventListener("upgrade-success", handleUpgradeSuccess);
     };
-  }, [isLoaded, isSignedIn, fetchUsage]);
+  }, [isLoaded, accountId]);
+
+  const refetch = useCallback(() => loadUsage(fetchUsageResponse, { force: true }), []);
+  const retry = useCallback(() => retryUsage(fetchUsageResponse), []);
 
   const openCheckout = useCallback(
     async (opts?: {
@@ -183,15 +161,21 @@ export function useUsage(): UseUsageResult | null {
     }): Promise<{ success: boolean; error?: string }> => {
       if (checkoutInFlightRef.current)
         return { success: false, error: "Checkout already in progress" };
+      const generation = getValidatedAuthGeneration();
+      if (generation == null) return UNCONFIRMED_SESSION;
       if (!window.electronAPI?.cloudCheckout || !window.electronAPI?.openExternal) {
         return { success: false, error: "App not ready" };
       }
       checkoutInFlightRef.current = true;
       setCheckoutLoading(true);
       try {
-        const result = await window.electronAPI.cloudCheckout(opts);
+        if (!(await prepareAffiliateCheckout()))
+          return { success: false, error: "REFERRAL_UNAVAILABLE" };
+        if (generation !== getValidatedAuthGeneration()) return UNCONFIRMED_SESSION;
+        const result = await window.electronAPI.cloudCheckout(opts, generation);
+        if (generation !== getValidatedAuthGeneration()) return UNCONFIRMED_SESSION;
         if (result.success && result.url) {
-          pendingRefetchRef.current = true;
+          checkoutReturnGeneration.current = generation;
           await window.electronAPI.openExternal(result.url);
           return { success: true };
         }
@@ -204,26 +188,68 @@ export function useUsage(): UseUsageResult | null {
     []
   );
 
-  const openBillingPortal = useCallback(async (): Promise<{ success: boolean; error?: string }> => {
-    if (checkoutInFlightRef.current) return { success: false, error: "Already loading" };
-    if (!window.electronAPI?.cloudBillingPortal || !window.electronAPI?.openExternal) {
-      return { success: false, error: "App not ready" };
-    }
-    checkoutInFlightRef.current = true;
-    setCheckoutLoading(true);
-    try {
-      const result = await window.electronAPI.cloudBillingPortal();
-      if (result.success && result.url) {
-        pendingRefetchRef.current = true;
-        await window.electronAPI.openExternal(result.url);
-        return { success: true };
+  const openBillingPortal = useCallback(
+    async (
+      onReturn?: () => void,
+      signal?: AbortSignal
+    ): Promise<{
+      success: boolean;
+      error?: string;
+      code?: string;
+    }> => {
+      if (checkoutInFlightRef.current) return { success: false, error: "Already loading" };
+      const generation = getValidatedAuthGeneration();
+      if (generation == null || signal?.aborted) return UNCONFIRMED_SESSION;
+      if (!window.electronAPI?.cloudBillingPortal || !window.electronAPI?.openExternal) {
+        return { success: false, error: "App not ready" };
       }
-      return { success: false, error: result.error || "Failed to open billing portal" };
-    } finally {
-      checkoutInFlightRef.current = false;
-      setCheckoutLoading(false);
-    }
-  }, []);
+      checkoutInFlightRef.current = true;
+      setCheckoutLoading(true);
+      const release = (): void => {
+        checkoutInFlightRef.current = false;
+        setCheckoutLoading(false);
+      };
+      signal?.addEventListener("abort", release, { once: true });
+      try {
+        const result = await window.electronAPI.cloudBillingPortal(generation);
+        if (signal?.aborted || generation !== getValidatedAuthGeneration())
+          return UNCONFIRMED_SESSION;
+        if (result.success && result.url) {
+          // The browser visit outlives Settings. Refresh the signed-in account on
+          // return even if the original view and its summary have gone away.
+          const handleReturn = (): void => {
+            if (generation !== getValidatedAuthGeneration()) return;
+            void loadUsage(fetchUsageResponse, { force: true });
+            if (!signal?.aborted) onReturn?.();
+          };
+          window.addEventListener("focus", handleReturn, { once: true });
+          try {
+            const opened = await window.electronAPI.openExternal(result.url);
+            if (opened?.success === false) {
+              throw new Error(opened.error || "Failed to open billing portal");
+            }
+            return { success: true };
+          } catch (error) {
+            window.removeEventListener("focus", handleReturn);
+            return {
+              success: false,
+              error: error instanceof Error ? error.message : "Failed to open billing portal",
+            };
+          }
+        }
+        return {
+          success: false,
+          error: result.error || "Failed to open billing portal",
+          code: result.code,
+        };
+      } finally {
+        signal?.removeEventListener("abort", release);
+        // An aborted visit already released the lock. A new visit may now own it.
+        if (!signal?.aborted) release();
+      }
+    },
+    []
+  );
 
   const switchPlan = useCallback(
     async (opts: {
@@ -231,6 +257,7 @@ export function useUsage(): UseUsageResult | null {
       tier: "pro" | "business";
     }): Promise<{ success: boolean; alreadyOnPlan?: boolean; error?: string }> => {
       if (checkoutInFlightRef.current) return { success: false, error: "Already loading" };
+      if (!hasValidatedAuthContext()) return UNCONFIRMED_SESSION;
       if (!window.electronAPI?.cloudSwitchPlan) {
         return { success: false, error: "App not ready" };
       }
@@ -238,20 +265,19 @@ export function useUsage(): UseUsageResult | null {
       setCheckoutLoading(true);
       try {
         const result = await window.electronAPI.cloudSwitchPlan(opts);
-        if (result.success) {
-          await fetchUsage();
-        }
+        if (result.success) await refetch();
         return result;
       } finally {
         checkoutInFlightRef.current = false;
         setCheckoutLoading(false);
       }
     },
-    [fetchUsage]
+    [refetch]
   );
 
   const previewSwitchPlan = useCallback(
     async (opts: { plan: "monthly" | "annual"; tier: "pro" | "business" }) => {
+      if (!hasValidatedAuthContext()) return UNCONFIRMED_SESSION;
       if (!window.electronAPI?.cloudPreviewSwitch) {
         return { success: false as const, error: "App not ready" };
       }
@@ -262,37 +288,45 @@ export function useUsage(): UseUsageResult | null {
 
   if (!isSignedIn) return null;
 
+  const data = state?.status === "success" ? state.data : null;
   const wordsUsed = data?.wordsUsed ?? 0;
-  const limit = data?.limit ?? 2000;
+  const limit = data?.limit ?? 0;
   const isSubscribed = data?.isSubscribed ?? false;
-  const isPersonallySubscribed = data?.entitlementSources.personal ?? false;
-  const status = data?.status ?? "active";
-  const isPastDue = PAID_PLANS.has(data?.plan ?? "free") && status === "past_due";
-  const isOverLimit = !isSubscribed && limit > 0 && wordsUsed >= limit;
-  const isApproachingLimit = !isSubscribed && limit > 0 && wordsUsed >= limit * 0.8 && !isOverLimit;
+  const isTrial = data?.isTrial ?? false;
+  const hasPaidAccess = data ? data.isSubscribed || data.isTrial : null;
+  const isOverLimit = Boolean(data) && !isSubscribed && limit > 0 && wordsUsed >= limit;
+  const isApproachingLimit =
+    Boolean(data) && !isSubscribed && limit > 0 && wordsUsed >= limit * 0.8 && !isOverLimit;
 
   return {
+    status: state?.status ?? "idle",
+    isRefreshing: state?.status === "success" && state.isRefreshing,
+    isRetrying: state?.status === "error" && state.isRetrying,
+    error: state?.status === "error" ? state.error : null,
+    retry,
+    refetch,
+    hasPaidAccess,
+    hasPaidAccessOptimistic: hasPaidAccess !== false,
     plan: data?.plan ?? "free",
-    status,
-    isPastDue,
+    subscriptionStatus: data?.subscriptionStatus ?? null,
+    isPastDue: data ? isPastDueUsage(data) : false,
     wordsUsed,
-    wordsRemaining: data?.wordsRemaining ?? (limit > 0 ? limit - wordsUsed : -1),
+    wordsRemaining: data?.wordsRemaining ?? 0,
     limit,
     isSubscribed,
-    isPersonallySubscribed,
+    isPersonallySubscribed: data?.entitlementSources.personal ?? false,
+    storeBilling: data ? storeBillingOf(data) : null,
     entitledWorkspaceIds: data?.entitlementSources.workspaceIds ?? [],
-    isTrial: data?.isTrial ?? false,
+    isTrial,
     trialDaysLeft: data?.trialDaysLeft ?? null,
     currentPeriodEnd: data?.currentPeriodEnd ?? null,
     billingInterval: data?.billingInterval ?? null,
     isOverLimit,
     isApproachingLimit,
     resetAt: data?.resetAt ?? null,
-    isLoading,
-    hasLoaded,
-    error,
+    meeting: data?.meeting ?? null,
+    workspaceScope: data?.workspaceScope ?? null,
     checkoutLoading,
-    refetch: fetchUsage,
     openCheckout,
     openBillingPortal,
     switchPlan,

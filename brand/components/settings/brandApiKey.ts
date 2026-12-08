@@ -1,7 +1,7 @@
 import { useSettingsStore, setResolvedLLMConfig } from "@/stores/settingsStore";
 import type { InferenceScope } from "@/config/inferenceScopes";
 import { getBrandRegionModelConfig } from "@brand/config/brand";
-import type { BrandRegionId } from "@brand/config/brand";
+import type { BrandModelScope, BrandRegionId } from "@brand/config/brand";
 import { getStoredBrandChoice, setStoredBrandChoice } from "./brandChoice";
 
 /**
@@ -46,7 +46,8 @@ export async function setOxeegenRegionKey(region: BrandRegionId, key: string): P
   }
 }
 
-const LLM_SCOPES: InferenceScope[] = [
+// LLM scopes that have a brand model (the optional vision scope has none).
+const LLM_SCOPES: Extract<InferenceScope, BrandModelScope>[] = [
   "dictationCleanup",
   "dictationAgent",
   "chatIntelligence",

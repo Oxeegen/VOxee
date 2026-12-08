@@ -1,7 +1,21 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
-import { Mic, Sparkles, Bot, Languages, Users, FileText, Rocket, ChevronLeft, ChevronRight, Pause, Play, ArrowRight, Keyboard } from "lucide-react";
+import {
+  Mic,
+  Sparkles,
+  WandSparkles as Bot,
+  Languages,
+  Users,
+  FileText,
+  Zap as Rocket,
+  ChevronLeft,
+  ChevronRight,
+  Square as Pause,
+  Play,
+  ArrowRight,
+  Keyboard,
+} from "@/components/icons";
 import { Button } from "@/components/ui/button";
 import { useAgentName } from "@/utils/agentName";
 import { useSettingsStore } from "@/stores/settingsStore";
