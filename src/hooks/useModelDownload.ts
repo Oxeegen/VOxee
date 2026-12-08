@@ -1,19 +1,54 @@
 import { useState, useCallback, useEffect, useRef } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
-import { useDialogs } from "./useDialogs";
 import { useToast } from "../components/ui/useToast";
 import type {
   LocalLLMDownloadProgressEvent,
-  LocalLLMModelStatus,
-  ParakeetModelResult,
+  LocalModelDownloadStatus,
   WhisperDownloadProgressData,
-  WhisperModelResult,
 } from "../types/electron";
-import { clearMissingLocalModelSelections } from "../stores/settingsStore";
+import { usePolicyStore } from "../stores/policyStore";
+import {
+  allowedLocalModelIds,
+  isLocalModelAllowedByPolicy,
+  isModeAllowedByPolicy,
+  isPolicyActionAllowed,
+  LOCAL_MODEL_REFUSAL_MESSAGE_KEYS,
+  localModelRefusal,
+  type PolicyDecisionSnapshot,
+} from "../stores/policyRules";
+import type { PolicyScope } from "../types/policy";
+import {
+  clearMissingLocalModelSelections,
+  meetingUsesLocalModel,
+  recordMeetingLocalModelDeletion,
+} from "../stores/settingsStore";
+import { getRunnableSpeechModel } from "../models/registryData.js";
+import type { ConfirmDialogState } from "./useDialogs";
+import { forgetPendingLocalModelById } from "../components/onboarding/pendingLocalModels";
 import "../types/electron";
 
 const PROGRESS_THROTTLE_MS = 100;
+
+/**
+ * Fired on this window whenever a local model lands on or leaves the disk
+ * (download complete, model deleted), so surfaces that mirror disk truth
+ * without owning the download — e.g. useRequiredLocalModels — can re-check.
+ */
+export const LOCAL_MODELS_CHANGED_EVENT = "openwhispr-local-models-changed";
+
+export interface LocalModelsChange {
+  modelType: ModelType;
+  action: "download" | "delete";
+}
+
+function notifyLocalModelsChanged(modelType: ModelType, action: LocalModelsChange["action"]): void {
+  window.dispatchEvent(
+    new CustomEvent<LocalModelsChange>(LOCAL_MODELS_CHANGED_EVENT, {
+      detail: { modelType, action },
+    })
+  );
+}
 
 export interface DownloadProgress {
   percentage: number;
@@ -25,82 +60,159 @@ export interface DownloadProgress {
 
 export type ModelType = "whisper" | "llm" | "parakeet";
 
+function getModelDeleteConfirmation(
+  t: TFunction,
+  modelType: ModelType,
+  modelId: string
+): Omit<ConfirmDialogState, "open" | "onConfirm"> {
+  let description = t("transcription.deleteModel.description");
+  if (modelType !== "llm" && meetingUsesLocalModel(modelType, modelId)) {
+    const model =
+      modelType === "whisper"
+        ? getRunnableSpeechModel("whisperModels", modelId)
+        : getRunnableSpeechModel("parakeetModels", modelId);
+    description = t("transcription.deleteModel.usedByNoteRecording", {
+      model: model?.name ?? modelId,
+    });
+  }
+  return {
+    title: t("transcription.deleteModel.title"),
+    description,
+    confirmText: t("common.delete"),
+    cancelText: t("common.cancel"),
+    variant: "destructive",
+  };
+}
+
 interface UseModelDownloadOptions {
   modelType: ModelType;
   onDownloadComplete?: () => void;
   onModelsCleared?: () => void;
+  /**
+   * false: a failure is only recorded in downloadErrors, and a refused request
+   * raises no "download in progress" toast, for screens that show both inline.
+   */
+  showErrorDialog?: boolean;
 }
 
 interface ModelDownloadTerminalEvent {
   type: "complete" | "error";
-  modelId: string;
   error?: string;
   code?: string;
+  sequence?: number;
 }
 
-interface PendingModelDownloadRequest {
-  modelId: string;
-  terminalEvent?: ModelDownloadTerminalEvent;
-}
-
-type TranscriptionModelStatus = WhisperModelResult | ParakeetModelResult;
+type LLMDownloadProgressData = LocalLLMDownloadProgressEvent & { sequence?: number };
 
 export function formatETA(seconds: number): string {
   if (seconds < 60) return `${Math.round(seconds)}s`;
   const minutes = Math.floor(seconds / 60);
-  const remainingSeconds = Math.round(seconds % 60);
-  return `${minutes}m ${remainingSeconds}s`;
+  return `${minutes}m ${Math.round(seconds % 60)}s`;
 }
 
-function getDownloadErrorMessage(t: TFunction, error: string, code?: string): string {
-  if (code === "EXTRACTION_FAILED" || error.includes("installation failed"))
+// Retrying can't change these answers; POLICY_UNRESOLVABLE can clear by itself, so
+// it isn't one. A device that can't run the model answers the same way every time.
+const TERMINAL_POLICY_ERROR_CODES: ReadonlySet<string> = new Set([
+  "POLICY_MODEL_BLOCKED",
+  "POLICY_LOCAL_MODE_BLOCKED",
+  "POLICY_APP_VERSION_BLOCKED",
+  "PARAKEET_UNSUPPORTED_OS",
+]);
+
+function isPolicyErrorCode(code: string | undefined): boolean {
+  return code?.startsWith("POLICY_") ?? false;
+}
+
+// Periodic refreshes replace the policy object, so what it decides is compared instead.
+function localModelVerdictKey(
+  state: PolicyDecisionSnapshot & { accountId: string | null },
+  scope: PolicyScope
+): string {
+  return JSON.stringify([
+    state.status,
+    state.accountId,
+    isPolicyActionAllowed(state),
+    isModeAllowedByPolicy(state, scope, "local"),
+    allowedLocalModelIds(state, scope),
+  ]);
+}
+
+export function getDownloadErrorMessage(t: TFunction, error: string, code?: string): string {
+  const policyMessage = (LOCAL_MODEL_REFUSAL_MESSAGE_KEYS as Record<string, string>)[code ?? ""];
+  if (policyMessage) return t(policyMessage);
+  if (code === "PARAKEET_UNSUPPORTED_OS") return t("transcription.parakeet.unavailable");
+  if (code === "EXTRACTION_FAILED" || error.includes("installation failed")) {
     return t("hooks.modelDownload.errors.extractionFailed");
-  if (code === "TLS_ERROR" || error.includes("certificate") || error.includes("issuer"))
+  }
+  if (code === "TLS_ERROR" || error.includes("certificate") || error.includes("issuer")) {
     return t("hooks.modelDownload.errors.tlsError");
-  if (code === "ETIMEDOUT" || error.includes("timeout") || error.includes("stalled"))
+  }
+  if (code === "ETIMEDOUT" || error.includes("timeout") || error.includes("stalled")) {
     return t("hooks.modelDownload.errors.timeout");
-  if (code === "ENOTFOUND" || error.includes("ENOTFOUND"))
+  }
+  if (code === "ENOTFOUND" || error.includes("ENOTFOUND")) {
     return t("hooks.modelDownload.errors.notFound");
+  }
   if (error.includes("disk space")) return error;
-  if (error.includes("corrupted") || error.includes("incomplete") || error.includes("too small"))
+  if (error.includes("corrupted") || error.includes("incomplete") || error.includes("too small")) {
     return t("hooks.modelDownload.errors.corrupted");
-  if (error.includes("HTTP 429") || error.includes("rate limit"))
+  }
+  if (error.includes("HTTP 429") || error.includes("rate limit")) {
     return t("hooks.modelDownload.errors.rateLimited");
-  if (error.includes("HTTP 4") || error.includes("HTTP 5"))
+  }
+  if (error.includes("HTTP 4") || error.includes("HTTP 5")) {
     return t("hooks.modelDownload.errors.server", { error });
+  }
   return t("hooks.modelDownload.errors.generic", { error });
+}
+
+function isCancellation(error?: string, code?: string) {
+  return (
+    code === "DOWNLOAD_CANCELLED" ||
+    error?.includes("interrupted by user") ||
+    error?.includes("cancelled by user") ||
+    error?.includes("Download cancelled")
+  );
 }
 
 export function useModelDownload({
   modelType,
   onDownloadComplete,
   onModelsCleared,
+  showErrorDialog = true,
 }: UseModelDownloadOptions) {
   const { t } = useTranslation();
-  const [downloadingModel, setDownloadingModel] = useState<string | null>(null);
-  const [downloadProgress, setDownloadProgress] = useState<DownloadProgress>({
-    percentage: 0,
-    downloadedBytes: 0,
-    totalBytes: 0,
-  });
-  const [isCancelling, setIsCancelling] = useState(false);
-  const [isInstalling, setIsInstalling] = useState(false);
-  const [downloadError, setDownloadError] = useState<string | null>(null);
-  const isCancellingRef = useRef(false);
-  const lastProgressUpdateRef = useRef(0);
-  const downloadingModelRef = useRef<string | null>(null);
-  const downloadStateVersionRef = useRef(0);
-  const activeDownloadRequestRef = useRef<PendingModelDownloadRequest | null>(null);
-
-  const { showAlertDialog } = useDialogs();
   const { toast } = useToast();
-  const showAlertDialogRef = useRef(showAlertDialog);
+  const [downloads, setDownloads] = useState<Record<string, LocalModelDownloadStatus>>({});
+  const [cancellingModels, setCancellingModels] = useState<Set<string>>(new Set());
+  const [downloadErrors, setDownloadErrors] = useState<Record<string, string>>({});
+  const [downloadErrorCodes, setDownloadErrorCodes] = useState<Record<string, string | undefined>>(
+    {}
+  );
+  const policyScope = modelType === "llm" ? "llm" : "transcription";
+  const localModelVerdict = usePolicyStore((state) => localModelVerdictKey(state, policyScope));
+  const ownedRequestsRef = useRef(new Map<string, ModelDownloadTerminalEvent | null>());
+  const settlingDownloadsRef = useRef(new Set<string>());
+  const terminalSequencesRef = useRef<Record<string, number>>({});
+  const lastProgressUpdateRef = useRef<Record<string, number>>({});
   const onDownloadCompleteRef = useRef(onDownloadComplete);
   const onModelsClearedRef = useRef(onModelsCleared);
 
+  // A refusal answered the policy it was made under, so a new verdict lets the
+  // model be tried again: revoking and re-approving it mustn't leave it stuck.
+  const lastVerdictRef = useRef(localModelVerdict);
   useEffect(() => {
-    showAlertDialogRef.current = showAlertDialog;
-  }, [showAlertDialog]);
+    if (lastVerdictRef.current === localModelVerdict) return;
+    lastVerdictRef.current = localModelVerdict;
+    const refused = Object.keys(downloadErrorCodes).filter((modelId) =>
+      isPolicyErrorCode(downloadErrorCodes[modelId])
+    );
+    if (refused.length === 0) return;
+    const withoutRefused = <T>(record: Record<string, T>): Record<string, T> =>
+      Object.fromEntries(Object.entries(record).filter(([id]) => !refused.includes(id)));
+    setDownloadErrors(withoutRefused);
+    setDownloadErrorCodes(withoutRefused);
+  }, [downloadErrorCodes, localModelVerdict]);
 
   useEffect(() => {
     onDownloadCompleteRef.current = onDownloadComplete;
@@ -111,418 +223,337 @@ export function useModelDownload({
   }, [onModelsCleared]);
 
   useEffect(() => {
-    downloadingModelRef.current = downloadingModel;
-  }, [downloadingModel]);
-
-  useEffect(() => {
     const handleModelsCleared = () => onModelsClearedRef.current?.();
     window.addEventListener("openwhispr-models-cleared", handleModelsCleared);
     return () => window.removeEventListener("openwhispr-models-cleared", handleModelsCleared);
   }, []);
 
-  const hydrateActiveDownload = useCallback(
-    async (preferredModelId?: string, shouldApply: () => boolean = () => true) => {
-      const stateVersion = downloadStateVersionRef.current;
-
-      let activeModel:
-        | {
-            id: string;
-            downloadProgress?: number;
-            downloadedBytes?: number;
-            totalBytes?: number;
-            isInstalling?: boolean;
-          }
-        | undefined;
-      try {
-        if (modelType === "llm") {
-          const models: LocalLLMModelStatus[] | undefined =
-            await window.electronAPI?.modelGetAll?.();
-          const active =
-            models?.find((model) => model.isDownloading && model.id === preferredModelId) ??
-            models?.find((model) => model.isDownloading);
-          if (active) {
-            activeModel = {
-              id: active.id,
-              downloadProgress: active.downloadProgress,
-              downloadedBytes: active.downloadedSize,
-              totalBytes: active.totalSize,
-            };
-          }
-        } else {
-          const result =
-            modelType === "whisper"
-              ? await window.electronAPI?.listWhisperModels?.()
-              : await window.electronAPI?.listParakeetModels?.();
-          const models = result?.models as TranscriptionModelStatus[] | undefined;
-          const active =
-            models?.find((model) => model.isDownloading && model.model === preferredModelId) ??
-            models?.find((model) => model.isDownloading);
-          if (active) {
-            activeModel = {
-              id: active.model,
-              downloadProgress: active.downloadProgress,
-              downloadedBytes: active.downloadedBytes,
-              totalBytes: active.totalBytes,
-              isInstalling: active.isInstalling,
-            };
-          }
-        }
-      } catch {
-        return false;
-      }
-
-      if (!shouldApply()) return false;
-
-      // A progress/terminal event or a new request supersedes this snapshot.
-      if (downloadStateVersionRef.current !== stateVersion) {
-        return downloadingModelRef.current !== null;
-      }
-
-      if (!activeModel) return false;
-
-      downloadStateVersionRef.current += 1;
-      downloadingModelRef.current = activeModel.id;
-      setDownloadingModel(activeModel.id);
-      setIsInstalling(activeModel.isInstalling ?? false);
-      setDownloadError(null);
-      setDownloadProgress({
-        percentage: activeModel.downloadProgress || 0,
-        downloadedBytes: activeModel.downloadedBytes || 0,
-        totalBytes: activeModel.totalBytes || 0,
+  const updateDownload = useCallback(
+    (status: LocalModelDownloadStatus) => {
+      if (status.modelType !== modelType) return;
+      setDownloads((current) => {
+        const terminalSequence = terminalSequencesRef.current[status.modelId] || 0;
+        if (status.sequence !== 0 && status.sequence <= terminalSequence) return current;
+        const existing = current[status.modelId];
+        if (existing && existing.sequence > status.sequence) return current;
+        return { ...current, [status.modelId]: status };
       });
-      return true;
     },
     [modelType]
   );
 
-  const applyTerminalEvent = useCallback(
-    (data: ModelDownloadTerminalEvent) => {
-      const trackedModel = downloadingModelRef.current;
-      if (trackedModel && trackedModel !== data.modelId) return;
+  const removeDownload = useCallback((modelId: string, sequence?: number) => {
+    setDownloads((current) => {
+      const existing = current[modelId];
+      if (!existing || (sequence !== undefined && existing.sequence > sequence)) return current;
+      const { [modelId]: _removed, ...remaining } = current;
+      return remaining;
+    });
+  }, []);
 
-      const terminalVersion = ++downloadStateVersionRef.current;
+  const clearCancelling = useCallback((modelId: string) => {
+    setCancellingModels((current) => {
+      if (!current.has(modelId)) return current;
+      const next = new Set(current);
+      next.delete(modelId);
+      return next;
+    });
+  }, []);
 
-      if (data.type === "complete") {
-        void (async () => {
-          try {
-            await onDownloadCompleteRef.current?.();
-          } catch {
-            // The model is already on disk; a refresh failure is non-fatal.
-          } finally {
-            if (downloadStateVersionRef.current !== terminalVersion) return;
-            downloadingModelRef.current = null;
-            setIsInstalling(false);
-            setDownloadingModel(null);
-            setDownloadProgress({ percentage: 0, downloadedBytes: 0, totalBytes: 0 });
-          }
-        })();
-        return;
+  const settleDownload = useCallback(
+    async (modelId: string, sequence?: number) => {
+      if (settlingDownloadsRef.current.has(modelId)) return;
+      settlingDownloadsRef.current.add(modelId);
+      try {
+        await onDownloadCompleteRef.current?.();
+      } catch {
+        // The model is already on disk even if the UI refresh fails.
+      } finally {
+        removeDownload(modelId, sequence);
+        clearCancelling(modelId);
+        settlingDownloadsRef.current.delete(modelId);
       }
-
-      const msg = getDownloadErrorMessage(
-        t,
-        data.error || t("hooks.modelDownload.errors.unknown"),
-        data.code
-      );
-      setDownloadError(msg);
-      showAlertDialogRef.current({
-        title:
-          data.code === "EXTRACTION_FAILED"
-            ? t("hooks.modelDownload.installationFailed.title")
-            : t("hooks.modelDownload.downloadFailed.title"),
-        description: msg,
-      });
-      downloadingModelRef.current = null;
-      setIsInstalling(false);
-      setDownloadingModel(null);
-      setDownloadProgress({ percentage: 0, downloadedBytes: 0, totalBytes: 0 });
     },
-    [t]
+    [clearCancelling, removeDownload]
   );
 
-  const handleTranscriptionProgress = useCallback(
-    (_event: unknown, data: WhisperDownloadProgressData) => {
-      if (isCancellingRef.current) return;
+  // Screens that show progress inline (showErrorDialog false) say nothing extra here.
+  const reportInProgress = useCallback(() => {
+    if (!showErrorDialog) return;
+    toast({
+      title: t("hooks.modelDownload.downloadInProgress.title"),
+      description: t("hooks.modelDownload.downloadInProgress.description"),
+    });
+  }, [showErrorDialog, t, toast]);
 
-      const trackedModel = downloadingModelRef.current;
-      if (trackedModel && trackedModel !== data.model) return;
+  const reportError = useCallback(
+    (modelId: string, message: string, code?: string) => {
+      setDownloadErrors((current) => ({ ...current, [modelId]: message }));
+      setDownloadErrorCodes((current) => ({ ...current, [modelId]: code }));
+      if (!showErrorDialog) return;
+      toast({
+        title:
+          code === "EXTRACTION_FAILED"
+            ? t("hooks.modelDownload.installationFailed.title")
+            : t("hooks.modelDownload.downloadFailed.title"),
+        description: message,
+        variant: "destructive",
+      });
+    },
+    [showErrorDialog, t, toast]
+  );
 
-      if (data.type === "complete" || data.type === "error") {
-        if (data.code === "DOWNLOAD_CANCELLED") return;
-
-        const terminalEvent: ModelDownloadTerminalEvent = {
-          type: data.type,
-          modelId: data.model,
-          error: data.error,
-          code: data.code,
-        };
-        const activeRequest = activeDownloadRequestRef.current;
-        if (activeRequest?.modelId === data.model) {
-          downloadStateVersionRef.current += 1;
-          activeRequest.terminalEvent = terminalEvent;
-          return;
-        }
-        applyTerminalEvent(terminalEvent);
+  const handleTerminalDownload = useCallback(
+    async (
+      modelId: string,
+      type: "complete" | "error",
+      error?: string,
+      code?: string,
+      sequence?: number
+    ): Promise<void> => {
+      if (sequence !== undefined) {
+        terminalSequencesRef.current[modelId] = Math.max(
+          terminalSequencesRef.current[modelId] || 0,
+          sequence
+        );
+      }
+      if (ownedRequestsRef.current.has(modelId)) {
+        ownedRequestsRef.current.set(modelId, { type, error, code, sequence });
         return;
       }
-
-      downloadStateVersionRef.current += 1;
-      downloadingModelRef.current = data.model;
-      setDownloadingModel(data.model);
-      setDownloadError(null);
-
-      if (data.type === "progress") {
-        const now = Date.now();
-        if (now - lastProgressUpdateRef.current < PROGRESS_THROTTLE_MS) return;
-        lastProgressUpdateRef.current = now;
-        setIsInstalling(false);
-        setDownloadProgress({
-          percentage: data.percentage || 0,
-          downloadedBytes: data.downloaded_bytes || 0,
-          totalBytes: data.total_bytes || 0,
-        });
-      } else if (data.type === "installing") {
-        setIsInstalling(true);
-        setDownloadProgress((current) => ({
-          ...current,
-          percentage: data.percentage ?? 100,
-        }));
+      if (type === "complete") notifyLocalModelsChanged(modelType, "download");
+      if (type === "error" && !isCancellation(error, code)) {
+        const message = getDownloadErrorMessage(
+          t,
+          error || t("hooks.modelDownload.errors.unknown"),
+          code
+        );
+        reportError(modelId, message, code);
       }
+      await settleDownload(modelId, sequence);
     },
-    [applyTerminalEvent]
+    [modelType, reportError, settleDownload, t]
+  );
+
+  const handleNativeProgress = useCallback(
+    (data: WhisperDownloadProgressData) => {
+      if (data.type === "complete" || data.type === "error") {
+        void handleTerminalDownload(data.model, data.type, data.error, data.code, data.sequence);
+        return;
+      }
+      if (data.type !== "progress" && data.type !== "verifying" && data.type !== "installing")
+        return;
+
+      const isInstalling = data.type === "installing";
+      if (!isInstalling) {
+        const now = Date.now();
+        const lastUpdate = lastProgressUpdateRef.current[data.model] || 0;
+        if (now - lastUpdate < PROGRESS_THROTTLE_MS) return;
+        lastProgressUpdateRef.current[data.model] = now;
+      }
+      updateDownload({
+        modelType,
+        modelId: data.model,
+        phase: data.type === "progress" ? "downloading" : data.type,
+        progress: isInstalling ? data.percentage || 100 : data.percentage || 0,
+        downloadedBytes: isInstalling ? 0 : data.downloaded_bytes || 0,
+        totalBytes: isInstalling ? 0 : data.total_bytes || 0,
+        sequence: data.sequence || 0,
+      });
+    },
+    [handleTerminalDownload, modelType, updateDownload]
   );
 
   const handleLLMProgress = useCallback(
-    (_event: unknown, data: LocalLLMDownloadProgressEvent) => {
-      if (isCancellingRef.current) return;
-
+    (_event: unknown, data: LLMDownloadProgressData) => {
       if (data.type === "complete") {
-        const activeRequest = activeDownloadRequestRef.current;
-        if (activeRequest?.modelId === data.modelId) {
-          downloadStateVersionRef.current += 1;
-          activeRequest.terminalEvent = data;
-          return;
-        }
-        applyTerminalEvent({ ...data, modelId: data.modelId });
+        void handleTerminalDownload(data.modelId, data.type, undefined, undefined, data.sequence);
         return;
       }
-
       if (data.type === "error") {
-        const activeRequest = activeDownloadRequestRef.current;
-        if (activeRequest?.modelId === data.modelId) {
-          downloadStateVersionRef.current += 1;
-          activeRequest.terminalEvent = data;
-          return;
-        }
-        applyTerminalEvent({ ...data, modelId: data.modelId });
+        void handleTerminalDownload(data.modelId, data.type, data.error, data.code, data.sequence);
         return;
       }
-
-      const trackedModel = downloadingModelRef.current;
-      if (trackedModel && trackedModel !== data.modelId) return;
-
-      downloadStateVersionRef.current += 1;
-
       const now = Date.now();
-      const isComplete = (data.progress || 0) >= 100;
-      if (!isComplete && now - lastProgressUpdateRef.current < PROGRESS_THROTTLE_MS) {
-        return;
-      }
-      lastProgressUpdateRef.current = now;
-
-      downloadingModelRef.current = data.modelId;
-      setDownloadingModel(data.modelId);
-      setDownloadProgress({
-        percentage: data.progress || 0,
+      const lastUpdate = lastProgressUpdateRef.current[data.modelId] || 0;
+      if ((data.progress || 0) < 100 && now - lastUpdate < PROGRESS_THROTTLE_MS) return;
+      lastProgressUpdateRef.current[data.modelId] = now;
+      updateDownload({
+        modelType: "llm",
+        modelId: data.modelId,
+        phase: "downloading",
+        progress: data.progress || 0,
         downloadedBytes: data.downloadedSize || 0,
         totalBytes: data.totalSize || 0,
+        sequence: data.sequence || 0,
       });
     },
-    [applyTerminalEvent]
+    [handleTerminalDownload, updateDownload]
   );
 
   useEffect(() => {
-    let dispose: (() => void) | undefined;
-
-    if (modelType === "whisper") {
-      dispose = window.electronAPI?.onWhisperDownloadProgress(handleTranscriptionProgress);
-    } else if (modelType === "parakeet") {
-      dispose = window.electronAPI?.onParakeetDownloadProgress(handleTranscriptionProgress);
-    } else {
-      dispose = window.electronAPI?.onModelDownloadProgress(handleLLMProgress);
-    }
-
-    return () => {
-      dispose?.();
-    };
-  }, [handleTranscriptionProgress, handleLLMProgress, modelType]);
+    const dispose =
+      modelType === "whisper"
+        ? window.electronAPI?.onWhisperDownloadProgress((_event, data) =>
+            handleNativeProgress(data)
+          )
+        : modelType === "parakeet"
+          ? window.electronAPI?.onParakeetDownloadProgress((_event, data) =>
+              handleNativeProgress(data)
+            )
+          : window.electronAPI?.onModelDownloadProgress(handleLLMProgress);
+    return () => dispose?.();
+  }, [handleLLMProgress, handleNativeProgress, modelType]);
 
   useEffect(() => {
-    let cancelled = false;
-
-    const hydrateAfterMount = async () => {
-      // A remount can overlap a download starting or its final atomic file move.
-      // Retry briefly so a single transitional snapshot cannot restore the idle UI.
-      for (const delay of [0, 200, 600]) {
-        if (delay > 0) {
-          await new Promise((resolve) => setTimeout(resolve, delay));
-        }
-        if (cancelled) return;
-
-        const hydrated = await hydrateActiveDownload(undefined, () => !cancelled);
-        if (cancelled || hydrated || downloadingModelRef.current) return;
-      }
-    };
-
-    void hydrateAfterMount();
+    let disposed = false;
+    window.electronAPI
+      ?.modelGetActiveDownloads?.()
+      .then((activeDownloads) => {
+        if (!disposed) activeDownloads.forEach(updateDownload);
+      })
+      .catch(() => {});
     return () => {
-      cancelled = true;
+      disposed = true;
     };
-  }, [hydrateActiveDownload]);
+  }, [updateDownload]);
 
+  // Resolves true only when this request put the model on disk.
   const downloadModel = useCallback(
-    async (modelId: string, onSelectAfterDownload?: (id: string) => void) => {
-      if (downloadingModelRef.current) {
-        toast({
-          title: t("hooks.modelDownload.downloadInProgress.title"),
-          description: t("hooks.modelDownload.downloadInProgress.description"),
-        });
-        return;
+    async (modelId: string, onSelectAfterDownload?: (id: string) => void): Promise<boolean> => {
+      const policy = usePolicyStore.getState();
+      if (!isLocalModelAllowedByPolicy(policy, policyScope, modelId)) {
+        const { code, messageKey } = localModelRefusal(policy, policyScope);
+        reportError(modelId, t(messageKey), code);
+        return false;
       }
+      if (
+        ownedRequestsRef.current.has(modelId) ||
+        downloads[modelId] ||
+        (modelType !== "llm" && Object.keys(downloads).length > 0)
+      ) {
+        reportInProgress();
+        return false;
+      }
+
+      setDownloadErrorCodes((current) => ({ ...current, [modelId]: undefined }));
+      ownedRequestsRef.current.set(modelId, null);
+      setDownloadErrors((current) => {
+        if (!(modelId in current)) return current;
+        const { [modelId]: _removed, ...remaining } = current;
+        return remaining;
+      });
+      updateDownload({
+        modelType,
+        modelId,
+        phase: "downloading",
+        progress: 0,
+        downloadedBytes: 0,
+        totalBytes: 0,
+        sequence: 0,
+      });
+      lastProgressUpdateRef.current[modelId] = 0;
 
       let keepActiveDownloadState = false;
-      let terminalEventApplied = false;
-      const downloadRequest: PendingModelDownloadRequest = { modelId };
+      let isDuplicateRequest = false;
+      let succeeded = false;
 
       try {
-        downloadStateVersionRef.current += 1;
-        downloadingModelRef.current = modelId;
-        setDownloadingModel(modelId);
-        setIsInstalling(false);
-        setDownloadError(null);
-        setDownloadProgress({ percentage: 0, downloadedBytes: 0, totalBytes: 0 });
-        lastProgressUpdateRef.current = 0; // Reset throttle timer
-        activeDownloadRequestRef.current = downloadRequest;
+        const result =
+          modelType === "whisper"
+            ? await window.electronAPI?.downloadWhisperModel(modelId)
+            : modelType === "parakeet"
+              ? await window.electronAPI?.downloadParakeetModel(modelId)
+              : await window.electronAPI?.modelDownload?.(modelId);
 
-        let result: { success?: boolean; error?: string; code?: string } | undefined;
-
-        if (modelType === "whisper") {
-          result = await window.electronAPI?.downloadWhisperModel(modelId);
-        } else if (modelType === "parakeet") {
-          result = await window.electronAPI?.downloadParakeetModel(modelId);
-        } else {
-          result = (await window.electronAPI?.modelDownload?.(modelId)) as unknown as
-            { success: boolean; error?: string; code?: string } | undefined;
-        }
-
-        if (!result?.success) {
-          const wasCancelled =
-            result?.code === "DOWNLOAD_CANCELLED" ||
-            result?.error?.includes("interrupted by user") ||
-            result?.error?.includes("cancelled by user");
-          if (wasCancelled) return;
-
-          if (result?.code === "DOWNLOAD_IN_PROGRESS") {
-            const hydrated = await hydrateActiveDownload(modelId);
-            const terminalEvent = downloadRequest.terminalEvent;
-
-            if (terminalEvent) {
-              activeDownloadRequestRef.current = null;
-              terminalEventApplied = true;
-              applyTerminalEvent(terminalEvent);
-            } else if (hydrated) {
-              keepActiveDownloadState = true;
-            } else {
-              try {
-                await onDownloadCompleteRef.current?.();
-              } catch {
-                // The active download ended while the duplicate request was resolving.
-              }
-            }
-            toast({
-              title: t("hooks.modelDownload.downloadInProgress.title"),
-              description: t("hooks.modelDownload.downloadInProgress.description"),
-            });
-            return;
+        if (result?.success) {
+          succeeded = true;
+          notifyLocalModelsChanged(modelType, "download");
+          const currentPolicy = usePolicyStore.getState();
+          // Only the account matters: a rotated token is the same member.
+          if (
+            policy.accountId === currentPolicy.accountId &&
+            isLocalModelAllowedByPolicy(currentPolicy, policyScope, modelId)
+          ) {
+            onSelectAfterDownload?.(modelId);
           }
-
-          if (result?.error) {
-            const msg = getDownloadErrorMessage(t, result.error, result.code);
-            setDownloadError(msg);
-            showAlertDialog({
-              title:
-                result.code === "EXTRACTION_FAILED"
-                  ? t("hooks.modelDownload.installationFailed.title")
-                  : t("hooks.modelDownload.downloadFailed.title"),
-              description: msg,
-            });
+        } else if (result?.code === "DOWNLOAD_IN_PROGRESS") {
+          isDuplicateRequest = true;
+          const activeDownloads = await window.electronAPI?.modelGetActiveDownloads?.();
+          if (ownedRequestsRef.current.get(modelId)) return false;
+          const activeDownload = activeDownloads?.find(
+            (status) =>
+              status.modelType === modelType && (modelType !== "llm" || status.modelId === modelId)
+          );
+          if (activeDownload) {
+            updateDownload(activeDownload);
+            keepActiveDownloadState = activeDownload.modelId === modelId;
           }
-        } else {
-          onSelectAfterDownload?.(modelId);
-        }
-
-        // Await the refresh so the model list is updated before we clear
-        // the downloading state in `finally`. This prevents a flash where
-        // the model briefly appears "not downloaded".
-        try {
-          await onDownloadCompleteRef.current?.();
-        } catch {
-          // Non-fatal — the model is on disk regardless
+          reportInProgress();
+        } else if (!isCancellation(result?.error, result?.code)) {
+          const message = getDownloadErrorMessage(
+            t,
+            result?.error || t("hooks.modelDownload.errors.unknown"),
+            result?.code
+          );
+          reportError(modelId, message, result?.code);
         }
       } catch (error: unknown) {
-        if (isCancellingRef.current) return;
-
         const errorMessage = error instanceof Error ? error.message : String(error);
-        if (
-          !errorMessage.includes("interrupted by user") &&
-          !errorMessage.includes("cancelled by user") &&
-          !errorMessage.includes("DOWNLOAD_CANCELLED")
-        ) {
-          const msg = getDownloadErrorMessage(t, errorMessage);
-          setDownloadError(msg);
-          showAlertDialog({
-            title: t("hooks.modelDownload.downloadFailed.title"),
-            description: msg,
-          });
+        if (!isCancellation(errorMessage)) {
+          const code =
+            error && typeof error === "object" && "code" in error ? String(error.code) : undefined;
+          reportError(modelId, getDownloadErrorMessage(t, errorMessage, code), code);
         }
       } finally {
-        if (activeDownloadRequestRef.current === downloadRequest) {
-          activeDownloadRequestRef.current = null;
+        const terminalEvent = ownedRequestsRef.current.get(modelId);
+        ownedRequestsRef.current.delete(modelId);
+        if (isDuplicateRequest && terminalEvent) {
+          // A duplicate response cannot carry the original transfer's terminal result.
+          await handleTerminalDownload(
+            modelId,
+            terminalEvent.type,
+            terminalEvent.error,
+            terminalEvent.code,
+            terminalEvent.sequence
+          );
+        } else if (!keepActiveDownloadState) {
+          await settleDownload(modelId);
         }
-        if (keepActiveDownloadState) return;
-        if (terminalEventApplied) return;
-        downloadingModelRef.current = null;
-        setIsInstalling(false);
-        setDownloadingModel(null);
-        setDownloadProgress({ percentage: 0, downloadedBytes: 0, totalBytes: 0 });
       }
+      return succeeded;
     },
-    [applyTerminalEvent, hydrateActiveDownload, modelType, showAlertDialog, toast, t]
+    [
+      downloads,
+      handleTerminalDownload,
+      policyScope,
+      modelType,
+      reportError,
+      reportInProgress,
+      settleDownload,
+      t,
+      updateDownload,
+    ]
   );
 
   const deleteModel = useCallback(
     async (modelId: string, onComplete?: () => void) => {
       try {
-        if (modelType === "whisper") {
-          const result = await window.electronAPI?.deleteWhisperModel(modelId);
-          if (result?.success) {
-            toast({
-              title: t("hooks.modelDownload.modelDeleted.title"),
-              description: t("hooks.modelDownload.modelDeleted.descriptionWithSpace", {
-                sizeMb: result.freed_mb,
-              }),
-            });
-          }
-        } else if (modelType === "parakeet") {
-          const result = await window.electronAPI?.deleteParakeetModel(modelId);
-          if (result?.success) {
-            toast({
-              title: t("hooks.modelDownload.modelDeleted.title"),
-              description: t("hooks.modelDownload.modelDeleted.descriptionWithSpace", {
-                sizeMb: result.freed_mb,
-              }),
-            });
-          }
+        if (modelType !== "llm") {
+          const result =
+            modelType === "whisper"
+              ? await window.electronAPI?.deleteWhisperModel(modelId)
+              : await window.electronAPI?.deleteParakeetModel(modelId);
+          if (!result?.success) throw new Error(result?.error ?? "");
+          recordMeetingLocalModelDeletion(modelType, modelId);
+          toast({
+            title: t("hooks.modelDownload.modelDeleted.title"),
+            description: result.deleted
+              ? t("hooks.modelDownload.modelDeleted.descriptionWithSpace", {
+                  sizeMb: result.freed_mb,
+                })
+              : t("hooks.modelDownload.modelDeleted.description"),
+          });
         } else {
           // model-delete reports failure by resolving, not throwing — leaving the
           // model on disk, so the scopes pointing at it must stay untouched.
@@ -534,72 +565,102 @@ export function useModelDownload({
             description: t("hooks.modelDownload.modelDeleted.description"),
           });
         }
+        notifyLocalModelsChanged(modelType, "delete");
         onComplete?.();
       } catch (error: unknown) {
         const errorMessage = error instanceof Error ? error.message : String(error);
-        showAlertDialog({
+        toast({
           title: t("hooks.modelDownload.deleteFailed.title"),
           description: t("hooks.modelDownload.deleteFailed.description", { error: errorMessage }),
+          variant: "destructive",
         });
       }
     },
-    [modelType, toast, showAlertDialog, t]
+    [modelType, t, toast]
   );
 
-  const cancelDownload = useCallback(async () => {
-    if (!downloadingModel || isCancelling || isInstalling) return;
-
-    setIsCancelling(true);
-    isCancellingRef.current = true;
-    let cancelled = false;
-    try {
-      let result: { success: boolean; error?: string; code?: string } | undefined;
-      if (modelType === "whisper") {
-        result = await window.electronAPI?.cancelWhisperDownload();
-      } else if (modelType === "parakeet") {
-        result = await window.electronAPI?.cancelParakeetDownload();
-      } else {
-        result = await window.electronAPI?.modelCancelDownload?.(downloadingModel);
+  const confirmDeleteModel = useCallback(
+    async (
+      modelId: string,
+      showConfirm: (dialog: Omit<ConfirmDialogState, "open">) => void,
+      onComplete?: () => void
+    ): Promise<void> => {
+      if (
+        modelType !== "llm" &&
+        (await window.electronAPI
+          ?.isMeetingSpeechModelInUse?.(modelType, modelId)
+          .catch(() => false))
+      ) {
+        toast({
+          title: t("transcription.deleteModel.title"),
+          description: t("transcription.deleteModel.recordingInProgress"),
+        });
+        return;
       }
-      if (!result?.success) return;
-
-      cancelled = true;
-      toast({
-        title: t("hooks.modelDownload.downloadCancelled.title"),
-        description: t("hooks.modelDownload.downloadCancelled.description"),
+      showConfirm({
+        ...getModelDeleteConfirmation(t, modelType, modelId),
+        onConfirm: () => deleteModel(modelId, onComplete),
       });
-    } catch (error) {
-      console.error("Failed to cancel download:", error);
-    } finally {
-      setIsCancelling(false);
-      isCancellingRef.current = false;
-      if (!cancelled) return;
-
-      downloadStateVersionRef.current += 1;
-      downloadingModelRef.current = null;
-      setIsInstalling(false);
-      setDownloadingModel(null);
-      setDownloadProgress({ percentage: 0, downloadedBytes: 0, totalBytes: 0 });
-      onDownloadCompleteRef.current?.();
-    }
-  }, [downloadingModel, isCancelling, isInstalling, modelType, toast, t]);
-
-  const isDownloading = downloadingModel !== null;
-  const isDownloadingModel = useCallback(
-    (modelId: string) => downloadingModel === modelId,
-    [downloadingModel]
+    },
+    [deleteModel, modelType, t, toast]
   );
+
+  const cancelDownload = useCallback(
+    async (modelId?: string) => {
+      const targetModel = modelId || Object.keys(downloads)[0];
+      if (!targetModel || cancellingModels.has(targetModel)) return;
+      if (downloads[targetModel]?.phase === "installing") return;
+
+      setCancellingModels((current) => new Set(current).add(targetModel));
+      try {
+        const result =
+          modelType === "whisper"
+            ? await window.electronAPI?.cancelWhisperDownload()
+            : modelType === "parakeet"
+              ? await window.electronAPI?.cancelParakeetDownload()
+              : await window.electronAPI?.modelCancelDownload?.(targetModel);
+        if (result?.success) {
+          forgetPendingLocalModelById(targetModel);
+          toast({
+            title: t("hooks.modelDownload.downloadCancelled.title"),
+            description: t("hooks.modelDownload.downloadCancelled.description"),
+          });
+          return;
+        }
+      } catch (error) {
+        console.error("Failed to cancel download:", error);
+      }
+      clearCancelling(targetModel);
+    },
+    [cancellingModels, clearCancelling, downloads, modelType, t, toast]
+  );
+
+  const downloadingModel = Object.keys(downloads)[0] || null;
+  const activeDownload = downloadingModel ? downloads[downloadingModel] : null;
+  const errorMessages = Object.values(downloadErrors);
 
   return {
+    downloads,
+    downloadErrors,
+    downloadErrorCodes,
+    isPolicyBlockedModel: (modelId: string): boolean =>
+      TERMINAL_POLICY_ERROR_CODES.has(downloadErrorCodes[modelId] ?? ""),
     downloadingModel,
-    downloadProgress,
-    downloadError,
-    isDownloading,
-    isDownloadingModel,
-    isInstalling,
-    isCancelling,
+    downloadProgress: {
+      percentage: activeDownload?.progress || 0,
+      downloadedBytes: activeDownload?.downloadedBytes || 0,
+      totalBytes: activeDownload?.totalBytes || 0,
+    },
+    downloadError: errorMessages[errorMessages.length - 1] || null,
+    isDownloading: downloadingModel !== null,
+    isInstalling: activeDownload?.phase === "installing",
+    isVerifying: activeDownload?.phase === "verifying",
+    isCancelling: downloadingModel ? cancellingModels.has(downloadingModel) : false,
+    isDownloadingModel: (modelId: string) => !!downloads[modelId],
+    isCancellingModel: (modelId: string) => cancellingModels.has(modelId),
     downloadModel,
     deleteModel,
+    confirmDeleteModel,
     cancelDownload,
     formatETA,
   };

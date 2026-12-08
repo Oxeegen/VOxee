@@ -102,7 +102,7 @@
 4. Clear model cache: `rm -rf ~/.cache/openwhispr/whisper-models`
 5. Try cloud transcription as fallback
 
-**GPU acceleration (CUDA / Vulkan):** If the GPU-accelerated whisper-server crashes at startup (unsupported GPU, out of VRAM), OpenWhispr automatically restarts it on CPU, retries the same request, and shows a "using CPU instead" notice — the dictation still completes. GPU acceleration can be toggled off from the GPU card in the transcription model picker.
+**GPU acceleration (CUDA / Vulkan):** If the GPU-accelerated whisper-server crashes at startup (unsupported GPU, out of VRAM), OpenWhispr automatically restarts it on CPU, retries the same request, and shows a "using CPU instead" notice — the dictation still completes. GPU acceleration can be toggled off from the GPU card in the transcription model picker. That card also shows the error line that caused the fallback (for example `vk::PhysicalDevice::createDevice: ErrorDeviceLost`); include it, or a screenshot of the card, when you report a GPU problem.
 
 ### Wayland Clipboard Issues (Linux)
 
@@ -116,10 +116,36 @@
    - Debian/Ubuntu: `sudo apt install wl-clipboard`
    - Fedora/RHEL: `sudo dnf install wl-clipboard`
    - Arch: `sudo pacman -S wl-clipboard`
-2. Ensure a paste tool is installed (`xdotool` recommended, or `wtype` for Sway/Hyprland, or `ydotool` with daemon)
+2. OpenWhispr chooses a compositor-specific paste method:
+   - Hyprland: `wtype`, then `hyprctl dispatch sendshortcut`
+   - Sway and other wlroots compositors: `wtype`
+   - GNOME and KDE Plasma: the RemoteDesktop keyboard portal
+   - `ydotool` is a fallback and requires the `ydotoold` daemon
 3. Restart OpenWhispr after installing
 
 OpenWhispr tries clipboard methods in order: `wl-copy` (most reliable) → renderer `navigator.clipboard` → X11 fallback.
+
+On GNOME and KDE, the first automatic paste can show a remote-interaction permission dialog. Approval is remembered in `~/.cache/openwhispr/portal-paste-token`; revoking permission or invalidating that token makes the prompt return. If automatic paste fails, the transcription remains in the clipboard for manual paste.
+
+### Linux Window Flicker
+
+**Symptoms:** The dictation pill or other transparent windows flicker
+
+**Cause:** OpenWhispr composites on the GPU, except whenever an NVIDIA driver is loaded, where it already composites on the CPU. Some other drivers can flicker transparent windows too.
+
+**Fix:**
+
+1. With the official AppImage, deb, rpm or tar.gz build, add this line to `~/.config/open-whispr-flags.conf` (`$XDG_CONFIG_HOME/open-whispr-flags.conf` if you set `XDG_CONFIG_HOME`; create the file if it doesn't exist, and save it with Unix (LF) line endings):
+
+   ```text
+   --disable-gpu-compositing
+   ```
+
+2. Quit OpenWhispr and start it again. Closing the window only hides it, so quit from the tray icon, or, if your desktop shows no tray icon (GNOME without the AppIndicator extension), run `pkill -x open-whispr-app`.
+
+The interface then composites on the CPU, so hover effects and scrolling can feel slower. Delete the line to undo it.
+
+When you report the flicker, add `--log-level=debug` on its own line in the same file, restart, and attach the newest `~/.config/open-whispr/logs/debug-*.log` (under `$XDG_CONFIG_HOME` if you set it). Its "Linux GPU compositing" line shows which mode OpenWhispr started in.
 
 ### Linux System Audio PipeWire Issues
 
@@ -136,6 +162,18 @@ OpenWhispr tries clipboard methods in order: `wl-copy` (most reliable) → rende
 4. Restart OpenWhispr and start meeting transcription again
 5. No screen-share chooser is expected for Linux system audio; OpenWhispr captures the default sink monitor directly through PipeWire
 
+### GNOME Hold Keeps Recording (Linux)
+
+GNOME doesn't report the release when you let go of a modifier before the shortcut's main key. With Ctrl+Shift+D, letting go of Ctrl first leaves recording on.
+
+OpenWhispr stops recording in any release order once it can read your keyboard. Add your user to the `input` group, then log out and back in:
+
+```bash
+sudo usermod -aG input $USER
+```
+
+Until then, release the main key first: for Ctrl+Shift+D, lift D while Ctrl and Shift are still down. A single-key shortcut such as F8 also works with Hold.
+
 ### Meeting Transcription Issues
 
 **Symptoms:** Meeting detection not working, no transcription, audio not captured
@@ -150,7 +188,8 @@ OpenWhispr tries clipboard methods in order: `wl-copy` (most reliable) → rende
 
 1. System audio is captured by `windows-system-audio-helper.exe` (WASAPI process loopback), which hears every app on every output device — no permission prompt is needed
 2. If the helper is missing or fails (requires Windows 10 2004+), OpenWhispr automatically falls back to Chromium loopback, which only hears the _default_ output device — make sure your meeting app plays through the default device in that case
-3. If transcription shows "Continuing with microphone only", system audio capture failed entirely; check debug logs for `windows-system-audio-helper` entries
+3. On some machines the helper starts successfully but captures only digital silence — and Microsoft Teams call audio appears to be hidden from it regardless of configuration. OpenWhispr detects this a few seconds in (its capture is silent while an output device is still metering audio), starts Chromium loopback alongside, and switches the recording to it once it hears audio the helper is missing; the debug log shows `Windows system audio helper captured only silence, starting renderer loopback beside it`, then `Renderer loopback took over system audio capture`. The check runs for the whole meeting, so a call that goes missing after some other sound was captured still switches over — though audio playing continuously alongside the meeting (music in a browser tab, say) can mask it, since our capture never falls silent
+4. If transcription shows "Continuing with microphone only", system audio capture failed entirely; check debug logs for `windows-system-audio-helper` entries
 
 **All Platforms:**
 
@@ -159,17 +198,18 @@ OpenWhispr tries clipboard methods in order: `wl-copy` (most reliable) → rende
 3. Ensure your meeting app (Zoom, Teams, FaceTime) is running — process detection looks for known meeting applications
 4. If auto-detection fails, you can manually start recording from the in-app meeting prompt (an always-on-top overlay card — it works even with Focus/Do Not Disturb on and never appears in screen shares)
 
-### Agent Mode Issues
+### Voice Assistant Issues
 
-**Symptoms:** Agent overlay not appearing, no AI responses, streaming errors
+**Symptoms:** Assistant panel not appearing, no AI responses, streaming errors
 
 **Fix:**
 
-1. Ensure Agent Mode is enabled in Settings → Agent Mode
+1. Check your chat model under Settings → AI Models → Chat (the panel runs on the chat scope); the Voice Assistant toggle only gates in-place selection edits
 2. Check that you have a valid API key for your selected provider
-3. Verify the agent hotkey doesn't conflict with other global shortcuts
-4. For local models: ensure the model is downloaded and llama-server is running
-5. For Metal OOM on macOS: try a smaller local model
+3. Verify the Voice Assistant hotkey doesn't conflict with other global shortcuts
+4. Remember there is no separate assistant window. Press the Voice Assistant hotkey (or use the pill) and speak: highlighted text is edited in place; with auto-paste enabled, an answer pastes at a focused writable cursor. Without a writable cursor—or if the target changes while the answer is generated—OpenWhispr leaves the field untouched, opens the floating panel attached to the dictation pill, and copies the completed answer to the clipboard for manual paste
+5. For local models: ensure the model is downloaded and llama-server is running
+6. For Metal OOM on macOS: try a smaller local model
 
 ### Windows-Specific Issues
 
@@ -193,18 +233,22 @@ Allow OpenWhispr through Windows Firewall when using cloud transcription provide
 
 **Firewall prompt for sherpa-onnx (local Parakeet transcription):**
 
-Windows may ask whether to allow `sherpa-onnx-ws-win32-x64` on public and private networks the first time local Parakeet transcription starts. The bundled sherpa-onnx server only serves OpenWhispr itself over `127.0.0.1`, but it has no loopback-only bind option, so Windows sees it listening on all interfaces. Either choice is safe — Windows never filters loopback traffic, so transcription works even if you click Cancel. All-users installs register a firewall rule that blocks outside access and suppresses the prompt entirely; per-user and portable builds may still see it once.
+Windows may ask whether to allow `sherpa-onnx-ws-win32-x64` on public and private networks the first time local Parakeet transcription starts. The bundled sherpa-onnx server only serves OpenWhispr itself over `127.0.0.1`, but it has no loopback-only bind option, so Windows sees it listening on all interfaces. Either choice is safe — Windows never filters loopback traffic, so transcription works even if you click Cancel. All-users installs register a firewall rule that blocks outside access and suppresses the prompt entirely; per-user installs may still see it once.
 
 **Complete reset (after uninstalling):**
 
 ```batch
-rd /s /q "%APPDATA%\OpenWhispr"
-rd /s /q "%LOCALAPPDATA%\OpenWhispr"
+rd /s /q "%APPDATA%\open-whispr"
+rd /s /q "%LOCALAPPDATA%\open-whispr-updater"
+rd /s /q "%USERPROFILE%\.cache\openwhispr"
+del "%USERPROFILE%\.openwhispr\cli-bridge.json"
 ```
+
+The third line removes downloaded models and the local search index. If your user folder path has spaces or non-ASCII characters, models are in `C:\ProgramData\OpenWhispr\cache` (or `C:\OpenWhispr\cache`) instead.
 
 Then reinstall.
 
-**Logs location:** `%APPDATA%\OpenWhispr\logs\`
+**Logs location:** `%APPDATA%\open-whispr\logs\` (development and staging builds use `%APPDATA%\OpenWhispr-development` and `%APPDATA%\OpenWhispr-staging`)
 
 ## Enable Debug Mode
 

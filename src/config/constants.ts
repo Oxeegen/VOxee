@@ -65,11 +65,28 @@ export const buildApiUrl = (base: string, path: string): string => {
   return joinUrlDecorators(`${originAndPath}${normalizedPath}`, query, hash);
 };
 
+// Google's OpenAI-compatible API has its own versioned base, not an extra /v1.
+export const isGeminiOpenAIBase = (base: string): boolean => {
+  try {
+    const url = new URL(base);
+    return (
+      url.origin === "https://generativelanguage.googleapis.com" &&
+      url.pathname.replace(/\/+$/, "") === "/v1beta/openai"
+    );
+  } catch {
+    return false;
+  }
+};
+
 export const ensureV1Suffix = (base: string): string => {
   if (!base) return base;
   const normalized = normalizeBaseUrl(base) || base;
   const { path, query, hash } = splitUrlDecorators(normalized);
-  return joinUrlDecorators(path.endsWith("/v1") ? path : `${path}/v1`, query, hash);
+  return joinUrlDecorators(
+    path.endsWith("/v1") || isGeminiOpenAIBase(normalized) ? path : `${path}/v1`,
+    query,
+    hash
+  );
 };
 
 // Ordered bases to try when listing models from an OpenAI-compatible server.
@@ -121,8 +138,6 @@ export const API_ENDPOINTS = {
   GEMINI: "https://generativelanguage.googleapis.com/v1beta",
   GROQ_BASE: "https://api.groq.com/openai/v1",
   CORTI_MODELS_BASE: "https://ai.eu.corti.app/v1",
-  XAI_BASE: "https://api.x.ai/v1",
-  MISTRAL_BASE: "https://api.mistral.ai/v1",
   OPENROUTER_BASE: "https://openrouter.ai/api/v1",
   TRANSCRIPTION_BASE: DEFAULT_TRANSCRIPTION_BASE,
   TRANSCRIPTION: buildApiUrl(DEFAULT_TRANSCRIPTION_BASE, "/audio/transcriptions"),
@@ -147,10 +162,6 @@ export const LIST_SEARCH_THRESHOLD = 12;
 export const TOKEN_LIMITS = {
   MIN_TOKENS: 512,
   MAX_TOKENS: 2048,
-  MIN_TOKENS_ANTHROPIC: 100,
-  MAX_TOKENS_ANTHROPIC: 4096,
-  MIN_TOKENS_GEMINI: 100,
-  MAX_TOKENS_GEMINI: 8192,
   TOKEN_MULTIPLIER: 2, // text.length * multiplier
   REASONING_CONTEXT_SIZE: 4096,
 } as const;

@@ -1,88 +1,64 @@
-import React, { useState, useEffect, useLayoutEffect, useRef } from "react";
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from "react";
 import { useTranslation } from "react-i18next";
 import "./index.css";
-import { X } from "lucide-react";
 import { useToast } from "./components/ui/useToast";
-import { LoadingDots } from "./components/ui/LoadingDots";
 import { useHotkey } from "./hooks/useHotkey";
 import { formatHotkeyListLabel } from "./utils/hotkeys";
 import { useWindowDrag } from "./hooks/useWindowDrag";
+import { useLinuxPillInteractivity } from "./hooks/useLinuxPillInteractivity";
+import { useWindowsPillShape } from "./hooks/useWindowsPillShape";
 import { useAudioRecording } from "./hooks/useAudioRecording";
+import { useOnboardingAssistantDemo } from "./hooks/useOnboardingAssistantDemo";
+import { useLiveTranscriptPanel } from "./hooks/useLiveTranscriptPanel";
+import { useMainWindowSizeOwner } from "./hooks/useMainWindowSizeOwner";
+import { useMainProcessNotifications } from "./hooks/useMainProcessNotifications";
+import { useListeningEntrancePhase } from "./hooks/useListeningEntrancePhase";
+import { useWindowResizeCompensation } from "./hooks/useWindowResizeCompensation";
 import { useSettingsStore } from "./stores/settingsStore";
+import { isAgentAllowed } from "./stores/policyRules";
+import { usePolicyStore } from "./stores/policyStore";
+import { useTranscriptionContextAllowed } from "./hooks/usePolicy";
+import { meetingStartRefusalKey } from "./helpers/trayActionPolicy";
+import { VoicePill } from "./components/dictation/VoicePill";
+import { LiveTranscriptPanel } from "./components/dictation/LiveTranscriptPanel";
+import { VoiceModePanelCore } from "./components/dictation/VoiceModePanelCore";
+import { PillTooltip } from "./components/dictation/PillTooltip";
+import { PillCommandMenu } from "./components/dictation/PillCommandMenu";
+import { LiquidCancelButton } from "./components/dictation/LiquidCancelButton";
+import { createMainWindowResizeCoordinator } from "./utils/mainWindowResizeCoordinator";
+import {
+  LIVE_TRANSCRIPT_ENTRANCE_TIMING,
+  resolveLiveTranscriptEntrancePresentation,
+  resolveListeningEntrancePresentation,
+  resolveVoiceActivityPresentation,
+  resolveVoiceHorizontalDirection,
+  resolveVoicePillDock,
+  resolveVoicePillInteraction,
+  VOICE_PILL_FOOTPRINT,
+  isVoicePillActivationKey,
+  shouldActivateVoicePill,
+  shouldOfferLiveTranscriptReopen,
+} from "./helpers/voicePillPresentation";
 
-// Sound Wave Icon Component (for idle/hover states)
-const SoundWaveIcon = ({ size = 16 }) => {
-  return (
-    <div className="flex items-center justify-center gap-1">
-      <div
-        className={`bg-white rounded-full`}
-        style={{ width: size * 0.25, height: size * 0.6 }}
-      ></div>
-      <div className={`bg-white rounded-full`} style={{ width: size * 0.25, height: size }}></div>
-      <div
-        className={`bg-white rounded-full`}
-        style={{ width: size * 0.25, height: size * 0.6 }}
-      ></div>
-    </div>
-  );
-};
+const formatPillHotkeyLabel = (value) =>
+  formatHotkeyListLabel(value)
+    .replace(/\s*\+\s*/g, " + ")
+    .replace(/\s+/g, " ")
+    .trim();
 
-// Voice Wave Animation Component (for processing state)
-const VoiceWaveIndicator = ({ isListening }) => {
-  return (
-    <div className="flex items-center justify-center gap-0.5">
-      {[...Array(4)].map((_, i) => (
-        <div
-          key={i}
-          className={`w-0.5 bg-white rounded-full transition-[height] duration-150 ${
-            isListening ? "animate-pulse h-4" : "h-2"
-          }`}
-          style={{
-            animationDelay: isListening ? `${i * 0.1}s` : "0s",
-            animationDuration: isListening ? `${0.6 + i * 0.1}s` : "0s",
-          }}
-        />
-      ))}
-    </div>
-  );
-};
-
-// Tooltip Component
-const Tooltip = ({ children, content, emoji, align = "center" }) => {
-  const [isVisible, setIsVisible] = useState(false);
-
-  const alignClass =
-    align === "right" ? "right-0" : align === "left" ? "left-0" : "left-1/2 -translate-x-1/2";
-
-  const arrowClass =
-    align === "right" ? "right-3" : align === "left" ? "left-3" : "left-1/2 -translate-x-1/2";
-
-  return (
-    <div className="relative inline-block">
-      <div onMouseEnter={() => setIsVisible(true)} onMouseLeave={() => setIsVisible(false)}>
-        {children}
-      </div>
-      {isVisible && (
-        <div
-          className={`absolute bottom-full ${alignClass} mb-2 px-1.5 py-1 text-[10px] text-popover-foreground bg-popover border border-border rounded-md z-10 shadow-lg transition-opacity duration-150 whitespace-nowrap`}
-        >
-          {emoji && <span className="mr-1">{emoji}</span>}
-          {content}
-          <div
-            className={`absolute top-full ${arrowClass} w-0 h-0 border-l-2 border-r-2 border-t-2 border-transparent border-t-popover`}
-          ></div>
-        </div>
-      )}
-    </div>
-  );
+const UNMOUNTED_RESIZE = {
+  success: false,
+  superseded: true,
+  message: "Resize coordinator not mounted",
 };
 
 export default function App() {
   const [isHovered, setIsHovered] = useState(false);
   const [isCommandMenuOpen, setIsCommandMenuOpen] = useState(false);
-  const commandMenuRef = useRef(null);
   const buttonRef = useRef(null);
-  const { toast, dismiss, toastCount } = useToast();
+  const pillPresenceRef = useRef(null);
+  const { toast, dismiss, toastCount, dictationErrorActionCount, dismissByPresentation } =
+    useToast();
   const { t } = useTranslation();
   const { hotkey } = useHotkey();
   const { isDragging, handleMouseDown, handleMouseUp } = useWindowDrag();
@@ -94,10 +70,21 @@ export default function App() {
   const floatingIconAutoHide = useSettingsStore((s) => s.floatingIconAutoHide);
   const panelStartPosition = useSettingsStore((s) => s.panelStartPosition);
   const prevAutoHideRef = useRef(floatingIconAutoHide);
+  const [voiceHorizontalDirection, setVoiceHorizontalDirection] = useState(() =>
+    resolveVoiceHorizontalDirection(panelStartPosition)
+  );
+  const [mainWindowHorizontalDirection, setMainWindowHorizontalDirection] = useState(null);
 
   const setWindowInteractivity = React.useCallback((shouldCapture) => {
+    // Linux has one pointer-poll owner; native mouseleave must not undo its
+    // drag/menu capture or strand the next hover in click-through mode.
+    if (window.electronAPI?.getPlatform?.() === "linux") return;
     window.electronAPI?.setMainWindowInteractivity?.(shouldCapture);
   }, []);
+  const dismissDictationError = React.useCallback(
+    () => dismissByPresentation("dictation-error"),
+    [dismissByPresentation]
+  );
 
   useEffect(() => {
     setWindowInteractivity(false);
@@ -105,117 +92,186 @@ export default function App() {
   }, [setWindowInteractivity]);
 
   useEffect(() => {
-    const unsubscribeFallback = window.electronAPI?.onHotkeyFallbackUsed?.((data) => {
-      toast({
-        title: t("app.toasts.hotkeyChanged.title"),
-        description: t("app.toasts.hotkeyChanged.description", {
-          original: data.original,
-          fallback: data.fallback,
-        }),
-        duration: 8000,
-      });
-    });
-
-    const unsubscribeFailed = window.electronAPI?.onHotkeyRegistrationFailed?.((_data) => {
-      toast({
-        title: t("app.toasts.hotkeyUnavailable.title"),
-        description: t("app.toasts.hotkeyUnavailable.description"),
-        duration: 10000,
-      });
-    });
-
-    const showGpuFallbackToast = () => {
-      toast({
-        title: t("app.toasts.gpuFallback.title"),
-        description: t("app.toasts.gpuFallback.description"),
-        duration: 10000,
-      });
-    };
-    const unsubscribeCudaFallback =
-      window.electronAPI?.onCudaFallbackNotification?.(showGpuFallbackToast);
-    const unsubscribeGpuFallback =
-      window.electronAPI?.onGpuFallbackNotification?.(showGpuFallbackToast);
-
-    const unsubscribeCorrections = window.electronAPI?.onCorrectionsLearned?.((words) => {
-      if (words && words.length > 0) {
-        const wordList = words.map((w) => `\u201c${w}\u201d`).join(", ");
-        let toastId;
-        toastId = toast({
-          title: t("app.toasts.addedToDict", { words: wordList }),
-          variant: "success",
-          duration: 6000,
-          action: (
-            <button
-              onClick={async () => {
-                try {
-                  const result = await window.electronAPI?.undoLearnedCorrections?.(words);
-                  if (result?.success) {
-                    dismiss(toastId);
-                  }
-                } catch {
-                  // silently fail — word stays in dictionary
-                }
-              }}
-              className="text-[10px] font-medium px-2.5 py-1 rounded-sm whitespace-nowrap
-                text-emerald-100/90 hover:text-white
-                bg-emerald-500/15 hover:bg-emerald-500/25
-                border border-emerald-400/20 hover:border-emerald-400/35
-                transition-all duration-150"
-            >
-              {t("app.toasts.undo")}
-            </button>
-          ),
-        });
+    let disposed = false;
+    const applyDirection = (direction) => {
+      if (!disposed && (direction === "left" || direction === "right")) {
+        setMainWindowHorizontalDirection(direction);
       }
-    });
-
+    };
+    const unsubscribe =
+      window.electronAPI?.onMainWindowHorizontalDirectionChanged?.(applyDirection);
+    const initialDirection = window.electronAPI?.getMainWindowHorizontalDirection?.();
+    initialDirection?.then(applyDirection).catch(() => {});
     return () => {
-      unsubscribeFallback?.();
-      unsubscribeFailed?.();
-      unsubscribeCudaFallback?.();
-      unsubscribeGpuFallback?.();
-      unsubscribeCorrections?.();
+      disposed = true;
+      unsubscribe?.();
     };
-  }, [toast, dismiss, t]);
+  }, []);
 
-  useEffect(() => {
-    if (isCommandMenuOpen || toastCount > 0) {
-      setWindowInteractivity(true);
-    } else if (!isHovered) {
-      setWindowInteractivity(false);
-    }
-  }, [isCommandMenuOpen, isHovered, toastCount, setWindowInteractivity]);
+  useWindowResizeCompensation();
+  useMainProcessNotifications({ toast, dismiss, t });
 
+  const agentAllowed = usePolicyStore(isAgentAllowed);
+  const meetingAllowed = useTranscriptionContextAllowed("meeting");
+
+  const mainWindowResizeCoordinatorRef = useRef(null);
   useEffect(() => {
-    const resizeWindow = () => {
-      if (isCommandMenuOpen && toastCount > 0) {
-        window.electronAPI?.resizeMainWindow?.("EXPANDED");
-      } else if (isCommandMenuOpen) {
-        window.electronAPI?.resizeMainWindow?.("WITH_MENU");
-      } else if (toastCount > 0) {
-        window.electronAPI?.resizeMainWindow?.("WITH_TOAST");
-      } else {
-        window.electronAPI?.resizeMainWindow?.("BASE");
+    // Created in the effect, not lazily during render: React StrictMode's
+    // dev-only setup→cleanup→setup cycle then disposes and recreates it
+    // instead of disposing the only instance for the rest of the session.
+    const coordinator = createMainWindowResizeCoordinator({
+      resizeMainWindow: (sizeKey) => window.electronAPI?.resizeMainWindow?.(sizeKey),
+      resizeAssistantWindowToContent: (height) =>
+        window.electronAPI?.resizeAssistantWindowToContent?.(height),
+    });
+    mainWindowResizeCoordinatorRef.current = coordinator;
+    return () => {
+      coordinator.dispose();
+      if (mainWindowResizeCoordinatorRef.current === coordinator) {
+        mainWindowResizeCoordinatorRef.current = null;
       }
     };
-    resizeWindow();
-  }, [isCommandMenuOpen, toastCount]);
+  }, []);
+
+  const requestMainWindowSize = React.useCallback(
+    (sizeKey) =>
+      mainWindowResizeCoordinatorRef.current?.resizeMainWindow(sizeKey) ??
+      Promise.resolve(UNMOUNTED_RESIZE),
+    []
+  );
+  const resizeLiveTranscriptToContent = React.useCallback(
+    (height) =>
+      mainWindowResizeCoordinatorRef.current?.resizeAssistantWindowToContent(height) ??
+      Promise.resolve(UNMOUNTED_RESIZE),
+    []
+  );
+
+  const onPanelOpened = React.useCallback(() => setIsHovered(false), []);
+
+  // The live transcript needs recording state as effect deps, and recording
+  // needs it for errors and transcripts. This ref breaks the render-order
+  // cycle; it is read only at event time, never during render.
+  const liveTranscriptApiRef = useRef(null);
+
+  // Demo sessions only exist while onboarding is incomplete — skip the IPC otherwise.
+  const publishOnboardingDemoEvent = useCallback((event) => {
+    if (localStorage.getItem("onboardingCompleted") === "true") return;
+    window.electronAPI?.publishOnboardingDemoEvent?.(event);
+  }, []);
+  const runOnboardingAssistantDemo = useOnboardingAssistantDemo(
+    useCallback(
+      (event) => publishOnboardingDemoEvent({ ...event, kind: "assistant" }),
+      [publishOnboardingDemoEvent]
+    )
+  );
+
+  const handleDictationError = React.useCallback(() => {
+    liveTranscriptApiRef.current?.dismissForError();
+  }, []);
 
   const handleDictationToggle = React.useCallback(() => {
     setIsCommandMenuOpen(false);
-    setWindowInteractivity(false);
+    if (!liveTranscriptApiRef.current?.openRef.current) {
+      setWindowInteractivity(false);
+    }
   }, [setWindowInteractivity]);
 
+  const recording = useAudioRecording(toast, {
+    onToggle: handleDictationToggle,
+    onDemoEvent: publishOnboardingDemoEvent,
+    onOnboardingAssistantCommand: runOnboardingAssistantDemo,
+    dismissDictationError,
+    onDictationError: handleDictationError,
+    onShowTranscript: (text) => liveTranscriptApiRef.current?.showFinalText(text),
+  });
   const {
     isRecording,
     isProcessing,
+    isAssistantVoice,
+    isPreparing,
+    isStopping,
     micCaptureStatus,
     toggleListening,
     cancelRecording,
     cancelProcessing,
-  } = useAudioRecording(toast, {
-    onToggle: handleDictationToggle,
+    getAudioLevel,
+  } = recording;
+  const isVisuallyProcessing = isProcessing || isPreparing || isStopping;
+
+  const liveTranscript = useLiveTranscriptPanel({
+    resizeToContent: resizeLiveTranscriptToContent,
+    onWillOpen: onPanelOpened,
+    isRecording,
+    isProcessing,
+    isAssistantVoice,
   });
+
+  useLayoutEffect(() => {
+    liveTranscriptApiRef.current = liveTranscript;
+  });
+
+  // Must run before the size owner's ladder effect below: the error teardown
+  // drops the live transcript's open ref, which the ladder reads this commit.
+  useEffect(() => {
+    if (dictationErrorActionCount > 0) handleDictationError();
+  }, [dictationErrorActionCount, handleDictationError]);
+
+  // Direction is part of the interaction's geometry, not a live decoration.
+  // Hold the origin through processing and panel exit so every close animation
+  // returns to the same side from which that voice session started.
+  const voiceDirectionLocked = isRecording || isVisuallyProcessing || liveTranscript.mounted;
+  useLayoutEffect(() => {
+    if (voiceDirectionLocked) return;
+    setVoiceHorizontalDirection(
+      mainWindowHorizontalDirection ?? resolveVoiceHorizontalDirection(panelStartPosition)
+    );
+  }, [mainWindowHorizontalDirection, panelStartPosition, voiceDirectionLocked]);
+
+  const voiceActivity = resolveVoiceActivityPresentation({
+    isRecording,
+    // Mic warm-up is an acknowledged press, not work on a transcript. Keeping
+    // isPreparing out of the thinking state leaves the press on the pulsing
+    // "processing" mic-state pill instead of lighting the glow at hotkey time.
+    isProcessing: isProcessing || isStopping,
+    isAssistantVoice,
+  });
+  const listeningEntrancePhase = useListeningEntrancePhase(isRecording);
+  const listeningEntrance = resolveListeningEntrancePresentation({
+    isRecording,
+    phase: listeningEntrancePhase,
+  });
+  const isCompactPill = isRecording ? listeningEntrance.compactPill : voiceActivity.compactPill;
+  // BASE and RECORDING resolve to the same native box (windowConfig.js), so
+  // recording edges never call setBounds — resizing the transparent window
+  // always kicks a compositor frame. This flag still feeds the size ladder so
+  // a menu opening over the compact pill resolves to EXPANDED geometry.
+  const windowFitsCompactPill = isRecording || voiceActivity.compactPill;
+
+  const { dictationErrorPillHandoffActive, panelReturnResizeActive } = useMainWindowSizeOwner({
+    requestMainWindowSize,
+    dictationErrorActionCount,
+    toastCount,
+    isCommandMenuOpen,
+    isCompactPill: windowFitsCompactPill,
+    isDictationActive: isRecording || isVisuallyProcessing,
+    liveTranscriptOpen: liveTranscript.open,
+    liveTranscriptMounted: liveTranscript.mounted,
+    liveTranscriptOpenRef: liveTranscript.openRef,
+  });
+
+  useEffect(() => {
+    if (isCommandMenuOpen || toastCount > 0 || liveTranscript.mounted) {
+      setWindowInteractivity(true);
+    } else if (!isHovered) {
+      setWindowInteractivity(false);
+    }
+  }, [isCommandMenuOpen, isHovered, toastCount, liveTranscript.mounted, setWindowInteractivity]);
+
+  useEffect(() => {
+    if (isRecording && dictationErrorActionCount > 0) {
+      dismissByPresentation("dictation-error");
+    }
+  }, [isRecording, dictationErrorActionCount, dismissByPresentation]);
 
   // Sync auto-hide from main process — setState directly to avoid IPC echo
   useEffect(() => {
@@ -239,14 +295,66 @@ export default function App() {
     return () => unsubscribe?.();
   }, [cancelRecording]);
 
+  // The Agent companion pill's cancel button routes here: only this renderer
+  // owns the recording, so it decides what "cancel" means at arrival time.
+  useEffect(() => {
+    const unsubscribe = window.electronAPI?.onCancelDictation?.(() => {
+      if (isRecording || isPreparing) cancelRecording();
+      else if (isProcessing) cancelProcessing();
+    });
+    return () => unsubscribe?.();
+  }, [isRecording, isPreparing, isProcessing, cancelRecording, cancelProcessing]);
+
+  // Every tray refusal surfaces the pill first, so the message is visible even
+  // when the pill was hidden. useTrayQuickActions decides when one is needed.
+  const refuse = useCallback(
+    (messageKey) => {
+      void window.electronAPI?.showDictationPanel?.();
+      toast({ title: t(messageKey), variant: "default" });
+    },
+    [toast, t]
+  );
+
+  // The meeting hotkey and tray item start in main, which refuses under policy.
+  useEffect(
+    () =>
+      window.electronAPI?.onMeetingStartRefused?.((code) => refuse(meetingStartRefusalKey(code))),
+    [refuse]
+  );
+
+  // A meeting start that stopped another note's recording names that note here,
+  // over the call the user just joined.
+  useEffect(
+    () =>
+      window.electronAPI?.onMeetingRecordingSwitched?.((stoppedTitle) => {
+        void window.electronAPI?.showDictationPanel?.();
+        toast({
+          title: stoppedTitle
+            ? t("notes.meeting.recordingSwitched", { title: stoppedTitle })
+            : t("notes.meeting.recordingSwitchedUntitled"),
+          variant: "default",
+        });
+      }),
+    [toast, t]
+  );
+
   // Auto-hide the floating icon when idle (setting enabled or dictation cycle completed)
   useEffect(() => {
     let hideTimeout;
 
-    if (floatingIconAutoHide && !isRecording && !isProcessing && toastCount === 0) {
-      // Delay briefly so processing can start after recording stops without a flash
+    if (
+      floatingIconAutoHide &&
+      !isRecording &&
+      !isVisuallyProcessing &&
+      toastCount === 0 &&
+      !dictationErrorPillHandoffActive &&
+      !liveTranscript.mounted
+    ) {
+      // Delay briefly so processing can start after recording stops without a flash.
+      // onlyIfIdle prevents a stale timer firing across IPC from hiding a newly
+      // started dictation.
       hideTimeout = setTimeout(() => {
-        window.electronAPI?.hideWindow?.();
+        window.electronAPI?.hideWindow?.({ onlyIfIdle: true });
       }, 500);
     } else if (!floatingIconAutoHide && prevAutoHideRef.current) {
       window.electronAPI?.showDictationPanel?.();
@@ -254,37 +362,30 @@ export default function App() {
 
     prevAutoHideRef.current = floatingIconAutoHide;
     return () => clearTimeout(hideTimeout);
-  }, [isRecording, isProcessing, floatingIconAutoHide, toastCount]);
+  }, [
+    isRecording,
+    isVisuallyProcessing,
+    floatingIconAutoHide,
+    toastCount,
+    dictationErrorPillHandoffActive,
+    liveTranscript.mounted,
+  ]);
 
   const handleClose = () => {
     window.electronAPI.hideWindow();
   };
 
   useEffect(() => {
-    if (!isCommandMenuOpen) {
-      return;
-    }
-
-    const handleClickOutside = (event) => {
-      if (
-        commandMenuRef.current &&
-        !commandMenuRef.current.contains(event.target) &&
-        buttonRef.current &&
-        !buttonRef.current.contains(event.target)
-      ) {
-        setIsCommandMenuOpen(false);
-      }
-    };
-
-    document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, [isCommandMenuOpen]);
-
-  useEffect(() => {
     const handleKeyPress = (e) => {
       if (e.key === "Escape") {
         if (isCommandMenuOpen) {
           setIsCommandMenuOpen(false);
+        } else if (isRecording) {
+          cancelRecording();
+        } else if (isPreparing) {
+          cancelRecording();
+        } else if (isProcessing) {
+          cancelProcessing();
         } else {
           handleClose();
         }
@@ -293,119 +394,188 @@ export default function App() {
 
     document.addEventListener("keydown", handleKeyPress);
     return () => document.removeEventListener("keydown", handleKeyPress);
-  }, [isCommandMenuOpen]);
+  }, [
+    isCommandMenuOpen,
+    isRecording,
+    isPreparing,
+    isProcessing,
+    cancelRecording,
+    cancelProcessing,
+  ]);
 
   // Determine current mic state
   const getMicState = () => {
     if (isRecording && (micCaptureStatus === "reconnecting" || micCaptureStatus === "unavailable"))
       return "unavailable";
     if (isRecording) return "recording";
-    if (isProcessing) return "processing";
-    if (isHovered && !isRecording && !isProcessing) return "hover";
+    if (isVisuallyProcessing) return "processing";
+    if (isHovered && !isRecording && !isVisuallyProcessing) return "hover";
     return "idle";
   };
 
   const micState = getMicState();
 
-  const getMicButtonProps = () => {
-    const baseClasses =
-      "rounded-full w-10 h-10 flex items-center justify-center relative overflow-hidden border-2 border-white/70 cursor-pointer";
-
+  const getMicTooltip = () => {
     switch (micState) {
-      case "idle":
-      case "hover":
-        return {
-          className: `${baseClasses} bg-black/50 cursor-pointer`,
-          tooltip: formatHotkeyListLabel(hotkey),
-        };
       case "recording":
-        return {
-          className: `${baseClasses} bg-primary cursor-pointer`,
-          tooltip: t("app.mic.recording"),
-        };
+        return t("app.mic.recording");
       case "unavailable":
-        return {
-          className: `${baseClasses} bg-amber-500 cursor-pointer`,
-          tooltip: t("app.mic.waitingForMicrophone"),
-        };
+        return t("app.mic.waitingForMicrophone");
       case "processing":
-        return {
-          className: `${baseClasses} bg-accent cursor-not-allowed`,
-          tooltip: t("app.mic.processing"),
-        };
+        return t("app.mic.processing");
       default:
-        return {
-          className: `${baseClasses} bg-black/50 cursor-pointer`,
-          style: { transform: "scale(0.8)" },
-          tooltip: t("app.mic.clickToSpeak"),
-        };
+        return formatPillHotkeyLabel(hotkey);
     }
   };
 
-  const micProps = getMicButtonProps();
+  const micTooltip = getMicTooltip();
+  const panelOpen = liveTranscript.open;
+  const panelMounted = liveTranscript.mounted;
+  const canReopenLiveTranscript =
+    shouldOfferLiveTranscriptReopen({
+      manuallyCollapsed: liveTranscript.manuallyCollapsed,
+      isRecording,
+      isProcessing,
+      isAssistantVoice,
+    }) && !panelMounted;
+  const voicePillInteraction = resolveVoicePillInteraction({
+    liveTranscriptMounted: liveTranscript.mounted,
+    isRecording,
+    isProcessing,
+    isHovered,
+  });
+  const pillIsInteractive = voicePillInteraction.pillInteractive;
+  // The cancel button pours out of the pill as a fused liquid skin — except
+  // inside the Live Transcript panel, where the pill is already headless and
+  // the classic bordered circle stays (with the same emergence motion).
+  const [cancelSkinActive, setCancelSkinActive] = useState(false);
+  const cancelFused = !liveTranscript.open;
+  // isCompactPill tracks the pill's footprint through the entrance phases
+  // (logo-collapsed thinking renders 40×40 even while recording). These are
+  // targets, not rendered sizes: the pill transitions between footprints over
+  // GROW_TRANSITION, and the skin tweens its geometry to match
+  // (usePillFootprintTween in LiquidCancelButton).
+  const cancelPillFootprint = isCompactPill
+    ? VOICE_PILL_FOOTPRINT.recording
+    : VOICE_PILL_FOOTPRINT.idle;
+  const activateVoicePill = () => {
+    if (!pillIsInteractive) return;
+    if (canReopenLiveTranscript) {
+      liveTranscript.reopen();
+      return;
+    }
+    if (
+      shouldActivateVoicePill({
+        hasDragged,
+        liveTranscriptMounted: liveTranscript.mounted,
+        isProcessing: micState === "processing",
+        isAgentThinking: voiceActivity.isAgentThinking,
+      })
+    ) {
+      setIsCommandMenuOpen(false);
+      toggleListening();
+    }
+  };
+  const liveTranscriptEntrance = resolveLiveTranscriptEntrancePresentation(
+    liveTranscript.entrancePhase
+  );
+  const commonPillState =
+    micState === "unavailable"
+      ? "unavailable"
+      : listeningEntrance.activeState || voiceActivity.activeState || micState;
+  const voicePillDock = resolveVoicePillDock({
+    liveTranscriptOpen: liveTranscript.open,
+    liveTranscriptEntrancePhase: liveTranscript.entrancePhase,
+    panelStartPosition,
+    horizontalDirection: voiceHorizontalDirection,
+  });
+  const voicePillPopoverAlign =
+    panelStartPosition === "center" ? "center" : voiceHorizontalDirection;
+  const voicePillTravelDuration =
+    liveTranscript.open && liveTranscript.entrancePhase === "encapsulate"
+      ? LIVE_TRANSCRIPT_ENTRANCE_TIMING.encapsulateMs
+      : LIVE_TRANSCRIPT_ENTRANCE_TIMING.horizontalMs;
+  const dictationErrorSuppressesPill =
+    dictationErrorActionCount > 0 || dictationErrorPillHandoffActive;
+  // The pill hides while a dictation error owns the window and through the
+  // masked shrink back from the Live Transcript panel.
+  const pillVisuallySuppressed = dictationErrorSuppressesPill || panelReturnResizeActive;
+
+  const pillWindowShape = {
+    pillRef: pillPresenceRef,
+    captureWindow: isCommandMenuOpen || toastCount > 0 || panelMounted || isDragging,
+    pillInteractive: pillIsInteractive && !pillVisuallySuppressed,
+  };
+  useLinuxPillInteractivity(pillWindowShape);
+  useWindowsPillShape(pillWindowShape);
 
   return (
     <div className="dictation-window">
-      {/* Voice button - position determined by panelStartPosition setting */}
       <div
-        className={`fixed bottom-1 z-50 ${
-          panelStartPosition === "bottom-left"
-            ? "left-1"
-            : panelStartPosition === "center"
-              ? "left-1/2 -translate-x-1/2"
-              : "right-1"
-        }`}
+        className={`voice-pill-position voice-pill-position-${voicePillDock} fixed z-50 transition-opacity duration-150 ease-out ${
+          pillVisuallySuppressed ? "pointer-events-none" : ""
+        } ${pillVisuallySuppressed ? "opacity-0" : "opacity-100"}`}
+        style={{
+          "--voice-pill-travel-duration": `${voicePillTravelDuration}ms`,
+        }}
+        data-dictation-error-suppressed={dictationErrorSuppressesPill || undefined}
+        aria-hidden={pillVisuallySuppressed || undefined}
       >
         <div
-          className="relative flex items-center gap-2"
+          ref={pillPresenceRef}
+          className="relative flex items-center"
+          data-horizontal-direction={voiceHorizontalDirection}
           onMouseEnter={() => {
+            if (!pillIsInteractive) return;
             setIsHovered(true);
             setWindowInteractivity(true);
           }}
           onMouseLeave={() => {
             setIsHovered(false);
+            if (!pillIsInteractive) return;
             if (!isCommandMenuOpen) {
               setWindowInteractivity(false);
             }
           }}
         >
-          {(isRecording || isProcessing) && isHovered && (
-            <button
-              aria-label={
-                isRecording ? t("app.buttons.cancelRecording") : t("app.buttons.cancelProcessing")
-              }
-              onClick={(e) => {
-                e.stopPropagation();
-                isRecording ? cancelRecording() : cancelProcessing();
-              }}
-              className="group/cancel w-5 h-5 rounded-full bg-surface-2/90 hover:bg-destructive border border-border hover:border-destructive/70 flex items-center justify-center transition-colors duration-150 shadow-sm backdrop-blur-sm"
-            >
-              <X
-                size={10}
-                strokeWidth={2.5}
-                className="text-foreground group-hover/cancel:text-destructive-foreground transition-colors duration-150"
-              />
-            </button>
-          )}
-          <Tooltip
-            content={micProps.tooltip}
-            align={
-              panelStartPosition === "bottom-left"
-                ? "left"
-                : panelStartPosition === "center"
-                  ? "center"
-                  : "right"
-            }
+          <PillTooltip
+            content={canReopenLiveTranscript ? t("transcriptionPreview.label") : micTooltip}
+            disabled={panelMounted}
+            align={voicePillPopoverAlign}
           >
-            <button
+            <VoicePill
               ref={buttonRef}
+              variant={panelOpen ? "panel" : "floating"}
+              state={commonPillState}
+              expanded={!panelOpen && isCompactPill}
+              collapseToLogo={listeningEntrance.collapseToLogo}
+              waveformVisible={listeningEntrance.waveformVisible}
+              waveformOnlyWhileRecording={panelMounted}
+              integratedWithPanel={liveTranscript.open}
+              liquidFused={cancelSkinActive}
+              showExpandChevron={canReopenLiveTranscript && isHovered}
+              getAudioLevel={getAudioLevel}
+              isDragging={isDragging}
+              horizontalDirection={voiceHorizontalDirection}
+              role={pillIsInteractive ? "button" : "status"}
+              tabIndex={pillIsInteractive ? 0 : undefined}
+              aria-label={
+                canReopenLiveTranscript || liveTranscript.mounted
+                  ? t("transcriptionPreview.label")
+                  : micTooltip
+              }
               onMouseDown={(e) => {
+                if (panelMounted) {
+                  setHasDragged(false);
+                  return;
+                }
                 setIsCommandMenuOpen(false);
                 setDragStartPos({ x: e.clientX, y: e.clientY });
                 setHasDragged(false);
                 handleMouseDown(e);
               }}
               onMouseMove={(e) => {
+                if (panelMounted) return;
                 if (dragStartPos && !hasDragged) {
                   const distance = Math.sqrt(
                     Math.pow(e.clientX - dragStartPos.x, 2) +
@@ -418,113 +588,104 @@ export default function App() {
                 }
               }}
               onMouseUp={(e) => {
+                if (panelMounted) return;
                 handleMouseUp(e);
                 setDragStartPos(null);
               }}
               onClick={(e) => {
-                if (!hasDragged) {
-                  setIsCommandMenuOpen(false);
-                  toggleListening();
-                }
+                activateVoicePill();
                 e.preventDefault();
               }}
+              onKeyDown={(event) => {
+                if (event.repeat || !isVoicePillActivationKey(event.key)) return;
+                event.preventDefault();
+                activateVoicePill();
+              }}
               onContextMenu={(e) => {
+                if (panelMounted) return;
                 e.preventDefault();
                 if (!hasDragged) {
                   setWindowInteractivity(true);
                   setIsCommandMenuOpen((prev) => !prev);
                 }
               }}
-              onFocus={() => setIsHovered(true)}
-              onBlur={() => setIsHovered(false)}
-              className={micProps.className}
-              style={{
-                ...micProps.style,
-                cursor:
-                  micState === "processing"
-                    ? "not-allowed !important"
-                    : isDragging
-                      ? "grabbing !important"
-                      : "pointer !important",
-                transition:
-                  "transform 0.25s cubic-bezier(0.4, 0, 0.2, 1), background-color 0.25s ease-out",
+            />
+          </PillTooltip>
+          <LiquidCancelButton
+            visible={voicePillInteraction.cancelVisible}
+            fused={cancelFused}
+            pillWidth={cancelPillFootprint.width}
+            pillHeight={cancelPillFootprint.height}
+            pillState={commonPillState}
+            ariaLabel={
+              isRecording ? t("app.buttons.cancelRecording") : t("app.buttons.cancelProcessing")
+            }
+            onCancel={() => {
+              if (isRecording) cancelRecording();
+              else cancelProcessing();
+            }}
+            onFusedSkinChange={setCancelSkinActive}
+          />
+          {!panelMounted && isCommandMenuOpen && (
+            <PillCommandMenu
+              buttonRef={buttonRef}
+              align={voicePillPopoverAlign}
+              isRecording={isRecording}
+              agentAllowed={agentAllowed}
+              meetingAllowed={meetingAllowed}
+              isHovered={isHovered}
+              setWindowInteractivity={setWindowInteractivity}
+              onToggleListening={() => {
+                toggleListening();
               }}
-            >
-              {/* Background effects */}
-              <div
-                className="absolute inset-0 bg-gradient-to-br from-white/10 to-transparent transition-opacity duration-150"
-                style={{ opacity: micState === "hover" ? 0.8 : 0 }}
-              ></div>
-              <div
-                className="absolute inset-0 transition-colors duration-150"
-                style={{
-                  backgroundColor: micState === "hover" ? "rgba(0,0,0,0.1)" : "transparent",
-                }}
-              ></div>
-
-              {/* Dynamic content based on state */}
-              {micState === "idle" || micState === "hover" ? (
-                <SoundWaveIcon size={micState === "idle" ? 12 : 14} />
-              ) : micState === "recording" ? (
-                <LoadingDots />
-              ) : micState === "processing" ? (
-                <VoiceWaveIndicator isListening={true} />
-              ) : micState === "unavailable" ? (
-                <span className="text-white text-base font-bold">!</span>
-              ) : null}
-
-              {/* State indicator ring for recording */}
-              {micState === "recording" && (
-                <div className="absolute inset-0 rounded-full border-2 border-primary/50 animate-pulse"></div>
-              )}
-              {micState === "unavailable" && (
-                <div className="absolute inset-0 rounded-full border-2 border-amber-200/70 animate-pulse"></div>
-              )}
-
-              {/* State indicator ring for processing */}
-              {micState === "processing" && (
-                <div className="absolute inset-0 rounded-full border-2 border-primary/30 opacity-50"></div>
-              )}
-            </button>
-          </Tooltip>
-          {isCommandMenuOpen && (
-            <div
-              ref={commandMenuRef}
-              className="absolute bottom-full right-0 mb-3 w-48 rounded-lg border border-border bg-popover text-popover-foreground shadow-lg backdrop-blur-sm"
-              onMouseEnter={() => {
-                setWindowInteractivity(true);
+              onAskAssistant={() => {
+                setIsCommandMenuOpen(false);
+                void window.electronAPI?.openAgentWindow?.();
               }}
-              onMouseLeave={() => {
-                if (!isHovered) {
-                  setWindowInteractivity(false);
-                }
+              onStartMeeting={() => {
+                setIsCommandMenuOpen(false);
+                // Main refuses under policy before the start reaches the
+                // engine, so it never sends meeting-start-refused for this.
+                void window.electronAPI?.startManualMeeting?.().then((result) => {
+                  if (
+                    result?.code === "POLICY_MEETING_RECORDING_DISABLED" ||
+                    result?.code === "POLICY_UNRESOLVABLE"
+                  ) {
+                    refuse(meetingStartRefusalKey(result.code));
+                  }
+                });
               }}
-            >
-              <button
-                className="w-full px-3 py-2 text-left text-sm font-medium hover:bg-muted focus:bg-muted focus:outline-none"
-                onClick={() => {
-                  toggleListening();
-                }}
-              >
-                {isRecording
-                  ? t("app.commandMenu.stopListening")
-                  : t("app.commandMenu.startListening")}
-              </button>
-              <div className="h-px bg-border" />
-              <button
-                className="w-full px-3 py-2 text-left text-sm hover:bg-muted focus:bg-muted focus:outline-none"
-                onClick={() => {
-                  setIsCommandMenuOpen(false);
-                  setWindowInteractivity(false);
-                  handleClose();
-                }}
-              >
-                {t("app.commandMenu.hideForNow")}
-              </button>
-            </div>
+              onHide={() => {
+                setIsCommandMenuOpen(false);
+                setWindowInteractivity(false);
+                handleClose();
+              }}
+              onClose={() => setIsCommandMenuOpen(false)}
+            />
           )}
         </div>
       </div>
+
+      <VoiceModePanelCore
+        mode={panelOpen || panelMounted ? "live-transcript" : null}
+        open={panelOpen}
+        stage={liveTranscriptEntrance.coreStage}
+        horizontalDirection={voiceHorizontalDirection}
+        label={t("transcriptionPreview.label")}
+        measurementRevision={liveTranscript.measurementText}
+        onPreferredHeightChange={liveTranscript.requestHeight}
+      >
+        <LiveTranscriptPanel
+          text={liveTranscript.mounted ? liveTranscript.text : ""}
+          measurementText={liveTranscript.mounted ? liveTranscript.measurementText : ""}
+          phase={liveTranscript.phase}
+          processing={liveTranscript.mounted && isProcessing && !isAssistantVoice}
+          controlsVisible={liveTranscript.mounted && liveTranscriptEntrance.controlsVisible}
+          contentVisible={liveTranscript.mounted && liveTranscriptEntrance.contentVisible}
+          onCollapse={() => liveTranscript.close({ suppress: true })}
+          onHoldChange={liveTranscript.holdFinal}
+        />
+      </VoiceModePanelCore>
     </div>
   );
 }

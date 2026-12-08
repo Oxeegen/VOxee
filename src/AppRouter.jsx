@@ -1,36 +1,98 @@
-import React, { Suspense, useEffect, useState } from "react";
+import React, { Suspense, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import App from "./App.jsx";
-import AuthenticationStep from "./components/AuthenticationStep.tsx";
 import MeetingNotificationOverlay from "./components/MeetingNotificationOverlay.tsx";
-import TranscriptionPreviewOverlay from "./components/TranscriptionPreviewOverlay.tsx";
-import UpdateNotificationOverlay from "./components/UpdateNotificationOverlay.tsx";
-import WindowControls from "./components/WindowControls.tsx";
+import { PermissionGuideOverlay } from "./components/onboarding/PermissionGuideOverlay";
+import ReauthenticationScreen from "./components/ReauthenticationScreen.tsx";
+import BackgroundModelDownloadTray from "./components/onboarding/BackgroundModelDownloadTray.tsx";
+import { SettingsHost } from "./components/SettingsHost.tsx";
+import {
+  createOnboardingSession,
+  keepsOnboardingStepThroughPolicyRefetch,
+  LEGACY_ONBOARDING_STEP_KEY,
+  ONBOARDING_FLOW_VERSION,
+  ONBOARDING_SESSION_KEY,
+} from "./components/onboarding/flow";
 import VoxeeAppIcon from "@brand/components/ui/VoxeeAppIcon";
 import { BRAND } from "@brand/config/brand";
-import { Card, CardContent } from "./components/ui/card.tsx";
+import { applyManagedOxeegenConfig } from "@brand/components/settings/brandManaged";
 import { useAuth } from "./hooks/useAuth";
+import { useControlPanelWindowDrag } from "./hooks/useControlPanelWindowDrag";
 import { useTheme } from "./hooks/useTheme";
+import { mirrorActiveAccountScope } from "./lib/accountScopeMirror";
+import { usePolicyStore } from "./stores/policyStore";
+import { useSettingsStore } from "./stores/settingsStore";
+import { signOut } from "./lib/auth";
+import { Button } from "./components/ui/button";
+import { resolveSettledControlPanelWindowMode } from "./utils/controlPanelWindowMode.ts";
+import { resolveMacAccessibilityReadiness } from "./utils/macAccessibilityReadiness.ts";
+import { isAgentWindow, isControlPanelWindow } from "./utils/windowContext.ts";
+
+// Either marker means the flow is mid-way: the legacy step key is kept for
+// back-compat, the v2 session is what the rebuilt flow actually persists.
+const isOnboardingInProgress = () =>
+  localStorage.getItem(LEGACY_ONBOARDING_STEP_KEY) !== null ||
+  localStorage.getItem(ONBOARDING_SESSION_KEY) !== null;
 
 const ControlPanel = React.lazy(() => import("./components/ControlPanel.tsx"));
 const OnboardingFlow = React.lazy(() => import("./components/OnboardingFlow.tsx"));
 const VoxeeOnboarding = React.lazy(() => import("@brand/components/onboarding/VoxeeOnboarding"));
-const AgentOverlay = React.lazy(() => import("./components/AgentOverlay.tsx"));
+const AgentWindow = React.lazy(() => import("./components/agent/AgentWindow.tsx"));
 
 export default function AppRouter() {
   useTheme();
+  const { t } = useTranslation();
+  const deviceReady = usePolicyStore((state) => state.deviceReady);
+  const policyCode = usePolicyStore((state) => state.code);
+  const policyStatus = usePolicyStore((state) => state.status);
+  const localOnly = usePolicyStore((state) => state.localOnly);
+  const workspaceRequired = usePolicyStore((state) => state.workspaceRequired);
+  useEffect(() => {
+    void usePolicyStore.getState().bootstrap();
+  }, []);
+  useEffect(() => {
+    if (
+      deviceReady &&
+      isControlPanelWindow() &&
+      (policyCode === "DEVICE_POLICY_INVALID" || (localOnly && policyStatus === "error"))
+    )
+      void window.electronAPI?.setOnboardingWindowMode?.("restore");
+  }, [deviceReady, policyCode, localOnly, policyStatus]);
+  if (!deviceReady) return <LoadingFallback />;
+  if (policyCode === "DEVICE_POLICY_INVALID") {
+    return <LoadingFallback message={t("common.devicePolicyInvalid")} error />;
+  }
+  if (localOnly && policyStatus === "error") {
+    return (
+      <LoadingFallback
+        error
+        message={t(
+          workspaceRequired ? "common.deviceWorkspaceUnavailable" : "common.managedPolicyConflict"
+        )}
+        action={
+          workspaceRequired ? (
+            <Button onClick={() => void signOut()}>{t("common.logout")}</Button>
+          ) : undefined
+        }
+      />
+    );
+  }
   const params = window.location.search;
+
+  if (params.includes("permission-guide=true")) return <PermissionGuideOverlay />;
 
   if (params.includes("meeting-notification=true")) {
     return <MeetingNotificationOverlay />;
   }
 
-  if (params.includes("update-notification=true")) {
-    return <UpdateNotificationOverlay />;
-  }
-
-  if (params.includes("transcription-preview=true")) {
-    return <TranscriptionPreviewOverlay />;
+  // Before MainApp: it reports the onboarding state, which only the dictation
+  // window and the control panel may do.
+  if (isAgentWindow()) {
+    return (
+      <Suspense fallback={null}>
+        <AgentWindow />
+      </Suspense>
+    );
   }
 
   return <MainApp />;
@@ -38,23 +100,59 @@ export default function AppRouter() {
 
 function MainApp() {
   const { isSignedIn, isGracePeriodOnly, isLoaded: authLoaded } = useAuth();
+  const policyStatus = usePolicyStore((state) => state.status);
+  const localOnly = usePolicyStore((state) => state.localOnly);
+  const requireSignIn = usePolicyStore((state) => state.requireSignIn);
+  const policyResolved =
+    !isSignedIn ||
+    policyStatus === "managed" ||
+    policyStatus === "unmanaged" ||
+    policyStatus === "error";
+  const autoSyncReady = authLoaded && policyResolved && !localOnly;
 
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [showBrandOnboarding, setShowBrandOnboarding] = useState(false);
+  const policyAccountId = usePolicyStore((state) => state.accountId);
+  const lastResolvedPolicyAccount = useRef(null);
+  useEffect(() => {
+    if (policyResolved && isSignedIn) lastResolvedPolicyAccount.current = policyAccountId;
+  }, [isSignedIn, policyAccountId, policyResolved]);
+  const isWaitingForPolicyStart =
+    isSignedIn &&
+    !policyResolved &&
+    !keepsOnboardingStepThroughPolicyRefetch({
+      showOnboarding,
+      sessionValue: localStorage.getItem(ONBOARDING_SESSION_KEY),
+      policyAccountId,
+      lastResolvedAccountId: lastResolvedPolicyAccount.current,
+    });
   const [needsReauth, setNeedsReauth] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [postOnboardingSettingsSection, setPostOnboardingSettingsSection] = useState(undefined);
 
-  const isAgentPanel = window.location.search.includes("agent=true");
-  const isControlPanel =
-    !isAgentPanel &&
-    (window.location.pathname.includes("control") || window.location.search.includes("panel=true"));
-  const isDictationPanel = !isControlPanel && !isAgentPanel;
+  const isControlPanel = isControlPanelWindow();
+  const isDictationPanel = !isControlPanel;
+  // Covers every surface this window hosts: onboarding, reauth, the panel.
+  useControlPanelWindowDrag(isControlPanel);
+
+  // Brand: apply an administrator-managed Oxeegen connection (VDI / MSI machine
+  // file) at every startup, so a rotated key reaches every scope.
+  useEffect(() => {
+    if (BRAND.showAccount) return;
+    void applyManagedOxeegenConfig().catch(() => {});
+  }, []);
 
   useEffect(() => {
-    if (isAgentPanel) {
-      import("./components/AgentOverlay.tsx").catch(() => {});
-    } else if (isControlPanel) {
+    // Dictation supplies startup preferences, including on a hidden launch.
+    // Opening the control panel can retry a destination that was unavailable.
+    const { noteFilesEnabled, noteFilesPath } = useSettingsStore.getState();
+    void window.electronAPI?.noteFilesSetEnabled?.(noteFilesEnabled, noteFilesPath || undefined, {
+      startup: true,
+    });
+  }, []);
+
+  useEffect(() => {
+    if (isControlPanel) {
       import("./components/ControlPanel.tsx").catch(() => {});
 
       if (BRAND.showOnboarding && !localStorage.getItem("onboardingCompleted")) {
@@ -73,12 +171,19 @@ function MainApp() {
     // the previous account's rows while validation is still running. A failed
     // (guest/offline) resolution also counts as settled: canSync() then no-ops
     // because no validated auth context exists.
-    if (!isAgentPanel && authLoaded) {
+    if (autoSyncReady) {
       import("./services/SyncService.js")
         .then(({ syncService }) => syncService.startAutoSync())
         .catch(() => {});
     }
-  }, [authLoaded, isAgentPanel, isControlPanel]);
+  }, [autoSyncReady, isControlPanel]);
+
+  useEffect(() => {
+    // The dictation window cannot resolve a session (see mirrorActiveAccountScope),
+    // so its policy and managed identity follow the main process's account scope.
+    if (!isDictationPanel) return;
+    return mirrorActiveAccountScope();
+  }, [isDictationPanel]);
 
   useEffect(() => {
     if (!authLoaded) return;
@@ -87,11 +192,17 @@ function MainApp() {
     const authSkipped =
       localStorage.getItem("authenticationSkipped") === "true" ||
       localStorage.getItem("skipAuth") === "true";
-    const onboardingInProgress = localStorage.getItem("onboardingCurrentStep") !== null;
+    const onboardingInProgress = isOnboardingInProgress();
     const isReturningUser =
       !onboardingCompleted && isSignedIn && !isGracePeriodOnly && !onboardingInProgress;
 
     if (isReturningUser) {
+      localStorage.setItem("onboardingCompleted", "true");
+    }
+
+    // Brand: with upstream onboarding disabled, record it as completed — upstream
+    // keeps global hotkeys and popup surfaces suppressed (fail-closed) until it is.
+    if (!BRAND.showOnboarding && !onboardingCompleted) {
       localStorage.setItem("onboardingCompleted", "true");
     }
 
@@ -102,9 +213,15 @@ function MainApp() {
 
     if (isControlPanel) {
       if (!resolved) {
+        // Required sign-in mounts before the flow, but OAuth reloads still need its progress marker.
+        if (requireSignIn && !onboardingInProgress) {
+          localStorage.setItem(ONBOARDING_SESSION_KEY, JSON.stringify(createOnboardingSession()));
+        }
         setShowOnboarding(true);
-      } else if (BRAND.showAccount && !isSignedIn && !authSkipped) {
+      } else if (BRAND.showAccount && !isSignedIn && !localOnly && (requireSignIn || !authSkipped)) {
         setNeedsReauth(true);
+      } else {
+        setNeedsReauth(false);
       }
     }
 
@@ -127,7 +244,78 @@ function MainApp() {
     }
 
     setIsLoading(false);
-  }, [authLoaded, isControlPanel, isDictationPanel, isGracePeriodOnly, isSignedIn]);
+  }, [
+    authLoaded,
+    isControlPanel,
+    isDictationPanel,
+    isGracePeriodOnly,
+    isSignedIn,
+    localOnly,
+    requireSignIn,
+  ]);
+
+  useEffect(() => {
+    if (!isControlPanel || !authLoaded) return;
+    // Fast path: a user who already finished onboarding can never enter the
+    // compact flow only when their session or guest choice is still valid.
+    // Signed-out account users fall through so reauthentication can select the
+    // compact window without first flashing restored control-panel dimensions.
+    const completed = localStorage.getItem("onboardingCompleted") === "true";
+    const authSkipped =
+      localStorage.getItem("authenticationSkipped") === "true" ||
+      localStorage.getItem("skipAuth") === "true";
+    if (completed && !isOnboardingInProgress() && (isSignedIn || authSkipped)) {
+      void window.electronAPI?.setOnboardingWindowMode?.("restore");
+    }
+  }, [authLoaded, isControlPanel, isSignedIn]);
+
+  const settledControlPanelWindowMode = resolveSettledControlPanelWindowMode({
+    isControlPanel,
+    isLoading,
+    isWaitingForPolicyStart,
+    showOnboarding,
+    needsReauth,
+  });
+
+  useEffect(() => {
+    if (!settledControlPanelWindowMode) return;
+    // The main process waits for this renderer decision before showing the
+    // control panel, preventing a fresh install from flashing at 1200×800
+    // before its route-appropriate window mode is applied.
+    void window.electronAPI?.setOnboardingWindowMode?.(settledControlPanelWindowMode);
+  }, [settledControlPanelWindowMode]);
+
+  useEffect(() => {
+    if (isLoading || isWaitingForPolicyStart) return;
+
+    const onboardingCompleted = localStorage.getItem("onboardingCompleted") === "true";
+    const normalAppVisible =
+      onboardingCompleted && (!isControlPanel || (!showOnboarding && !needsReauth));
+    const authSkipped =
+      localStorage.getItem("authenticationSkipped") === "true" ||
+      localStorage.getItem("skipAuth") === "true";
+    // Main starts fail-closed. Only a renderer that has resolved the route and
+    // actually committed the normal app may release global hotkeys and popup
+    // surfaces; fresh installs and onboarding reloads keep them suppressed.
+    void window.electronAPI?.setOnboardingActive?.(!normalAppVisible);
+    let cancelled = false;
+    void resolveMacAccessibilityReadiness({
+      normalAppVisible,
+      isControlPanel,
+      isSignedIn,
+      authSkipped,
+      // The hidden dictation window cannot resolve Better Auth itself. Its
+      // persisted main-process scope proves this is a validated returning user.
+      readActiveAccountScope: window.electronAPI?.getActiveAccountScope,
+    }).then((readiness) => {
+      if (!cancelled && readiness) {
+        window.electronAPI?.markMacAccessibilityFeaturesReady?.(readiness.expectedAccountScope);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isControlPanel, isLoading, isSignedIn, isWaitingForPolicyStart, needsReauth, showOnboarding]);
 
   const handleOnboardingComplete = (options) => {
     if (options?.openSettings) {
@@ -135,6 +323,12 @@ function MainApp() {
     }
     setShowOnboarding(false);
     localStorage.setItem("onboardingCompleted", "true");
+    // The onboarding milestone: only this real completion records it, never the
+    // returning-user assignment above or a resumed session.
+    void window.electronAPI?.recordOnboardingCompleted?.({
+      setupMode: options?.setupMode ?? null,
+      flowVersion: `desktop-onboarding-${ONBOARDING_FLOW_VERSION}`,
+    });
   };
 
   const handleBrandOnboardingComplete = () => {
@@ -142,20 +336,10 @@ function MainApp() {
     localStorage.setItem("voxeeOnboardingCompleted", "true");
   };
 
-  // The agent overlay never touches account-scoped data, so it renders
-  // without waiting for auth resolution (guests can use it offline).
-  if (isAgentPanel) {
-    return (
-      <Suspense fallback={<LoadingFallback />}>
-        <AgentOverlay />
-      </Suspense>
-    );
-  }
-
   // isLoading clears once the onboarding effect has run, which itself waits
   // for authLoaded — and authLoaded terminates even when the session cannot
   // resolve (guest/offline presents as signed out).
-  if (isLoading) {
+  if (isLoading || isWaitingForPolicyStart) {
     return <LoadingFallback />;
   }
 
@@ -167,61 +351,45 @@ function MainApp() {
     );
   }
 
+  if (isControlPanel && requireSignIn && !isSignedIn) {
+    return <ReauthenticationScreen requiredByDevice onAuthComplete={() => setNeedsReauth(false)} />;
+  }
+
   if (isControlPanel && showOnboarding) {
     return (
       <Suspense fallback={<LoadingFallback />}>
         <OnboardingFlow onComplete={handleOnboardingComplete} />
+        <BackgroundModelDownloadTray placement="onboarding" />
       </Suspense>
     );
   }
 
   if (isControlPanel && needsReauth) {
     return (
-      <div
-        className="h-screen flex flex-col bg-background"
-        style={{ paddingTop: "env(safe-area-inset-top, 0px)" }}
-      >
-        <div
-          className="flex items-center justify-end w-full h-10 shrink-0"
-          style={{ WebkitAppRegion: "drag" }}
-        >
-          {window.electronAPI?.getPlatform?.() !== "darwin" && (
-            <div className="pr-1" style={{ WebkitAppRegion: "no-drag" }}>
-              <WindowControls />
-            </div>
-          )}
-        </div>
-        <div className="flex-1 px-6 overflow-y-auto flex items-center">
-          <div className="w-full max-w-sm mx-auto">
-            <Card className="bg-card/90 backdrop-blur-2xl border border-border/50 dark:border-white/5 shadow-lg rounded-xl overflow-hidden">
-              <CardContent className="p-6">
-                <AuthenticationStep
-                  onContinueWithoutAccount={() => {
-                    localStorage.setItem("authenticationSkipped", "true");
-                    localStorage.setItem("skipAuth", "true");
-                    setNeedsReauth(false);
-                  }}
-                  onAuthComplete={() => setNeedsReauth(false)}
-                  onNeedsVerification={() => {}}
-                />
-              </CardContent>
-            </Card>
-          </div>
-        </div>
-      </div>
+      <ReauthenticationScreen
+        onContinueWithoutAccount={() => {
+          localStorage.setItem("authenticationSkipped", "true");
+          localStorage.setItem("skipAuth", "true");
+          setNeedsReauth(false);
+        }}
+        onAuthComplete={() => setNeedsReauth(false)}
+      />
     );
   }
 
   return isControlPanel ? (
     <Suspense fallback={<LoadingFallback />}>
-      <ControlPanel initialSettingsSection={postOnboardingSettingsSection} />
+      <SettingsHost initialSection={postOnboardingSettingsSection}>
+        {(settingsNavigation) => <ControlPanel settingsNavigation={settingsNavigation} />}
+      </SettingsHost>
+      <BackgroundModelDownloadTray />
     </Suspense>
   ) : (
     <App />
   );
 }
 
-function LoadingFallback({ message }) {
+function LoadingFallback({ message, error = false, action }) {
   const { t } = useTranslation();
   const fallbackMessage = message || t("common.loading");
 
@@ -229,12 +397,15 @@ function LoadingFallback({ message }) {
     <div className="min-h-screen bg-background flex items-center justify-center">
       <div className="flex flex-col items-center gap-4 animate-[scale-in_300ms_ease-out]">
         <VoxeeAppIcon className="w-12 h-12 rounded-[0.7rem] drop-shadow-[0_2px_8px_rgba(94,74,245,0.18)] dark:drop-shadow-[0_2px_12px_rgba(94,74,245,0.25)]" />
-        <div className="w-7 h-7 rounded-full border-[2.5px] border-transparent border-t-primary animate-[spinner-rotate_0.8s_cubic-bezier(0.4,0,0.2,1)_infinite] motion-reduce:animate-none motion-reduce:border-t-muted-foreground motion-reduce:opacity-50" />
+        {!error && (
+          <div className="w-7 h-7 rounded-full border-[2.5px] border-transparent border-t-primary animate-[spinner-rotate_0.8s_cubic-bezier(0.4,0,0.2,1)_infinite] motion-reduce:animate-none motion-reduce:border-t-muted-foreground motion-reduce:opacity-50" />
+        )}
         {fallbackMessage && (
           <p className="text-[13px] font-medium text-muted-foreground dark:text-foreground/60 tracking-[-0.01em]">
             {fallbackMessage}
           </p>
         )}
+        {action}
       </div>
     </div>
   );

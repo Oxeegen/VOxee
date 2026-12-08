@@ -1,328 +1,84 @@
 import { useState, useRef, useEffect, useCallback } from "react";
-import { useTranslation } from "react-i18next";
-import ReasoningService, { type AgentStreamChunk } from "../../services/ReasoningService";
-import { isEnterpriseProvider } from "../../models/ModelRegistry";
-import { getSettings } from "../../stores/settingsStore";
-import { getAgentSystemPrompt } from "../../config/prompts";
-import { createToolRegistry } from "../../services/tools";
-import type { ToolRegistry } from "../../services/tools/ToolRegistry";
-import type { Message, AgentState, ToolCallInfo } from "./types";
-import type { ContainerScope } from "../../types/chat";
+import { useAuth } from "../../hooks/useAuth";
+import { getAuthRequestContextSnapshot, subscribeAuthBoundary } from "../../lib/authRequestContext";
+import {
+  createChatTurnEngine,
+  type ChatTurnEngine,
+  type ChatTurnOptions,
+  type SendToAIOptions,
+} from "./chatTurnEngine";
+import type { AgentState, Message } from "./types";
 
-const RAG_NOTE_LIMIT = 5;
-const RAG_NOTE_SNIPPET_LENGTH = 500;
+export type { OpenNoteContext, SendToAIOptions, TurnDetails, TurnHandler } from "./chatTurnEngine";
 
-const LOCAL_TOOL_MIN_PARAMS_B = 4;
-
-function estimateModelSizeB(modelId: string): number {
-  const match = modelId.match(/-([\d.]+)[bB]/);
-  return match ? parseFloat(match[1]) : 0;
-}
-
-async function buildRAGContext(userText: string, scope?: ContainerScope): Promise<string> {
-  if (!window.electronAPI?.semanticSearchNotes) return "";
-  try {
-    const results = await window.electronAPI.semanticSearchNotes(
-      userText,
-      RAG_NOTE_LIMIT,
-      scope?.spaceId ?? null,
-      scope?.folderId ?? null
-    );
-    if (!results || results.length === 0) return "";
-
-    const snippets = await Promise.all(
-      results.map(async (r: { id: number; title: string; score?: number }) => {
-        const note = await window.electronAPI.getNote(r.id);
-        if (!note) return null;
-        const content = (note.content || "").slice(0, RAG_NOTE_SNIPPET_LENGTH);
-        return `<note id="${note.id}" title="${note.title}">\n${content}\n</note>`;
-      })
-    );
-
-    return snippets.filter(Boolean).join("\n\n");
-  } catch {
-    return "";
-  }
-}
-
-interface UseChatStreamingOptions {
-  messages: Message[];
+interface UseChatStreamingOptions extends Omit<ChatTurnOptions, "userName" | "isOwnerCurrent"> {
   setMessages: React.Dispatch<React.SetStateAction<Message[]>>;
-  /** Optional note context to prepend to the system prompt (used by embedded note chat). */
-  noteContext?: string;
-  /** Optional container scope applied to RAG and the search_notes tool (container overview chat). */
-  searchScope?: ContainerScope;
-  onStreamComplete?: (assistantId: string, content: string, toolCalls?: ToolCallInfo[]) => void;
 }
 
 export interface ChatStreaming {
   agentState: AgentState;
   toolStatus: string;
   activeToolName: string;
-  sendToAI: (userText: string, allMessages: Message[]) => Promise<void>;
-  cancelStream: () => void;
+  sendToAI: (userText: string, messages: Message[], options?: SendToAIOptions) => Promise<void>;
+  cancelStream: (options?: { explicit?: boolean }) => void;
 }
 
-export function useChatStreaming({
-  messages,
-  setMessages,
-  noteContext: externalNoteContext,
-  searchScope,
-  onStreamComplete,
-}: UseChatStreamingOptions): ChatStreaming {
-  const { t } = useTranslation();
+export function useChatStreaming(options: UseChatStreamingOptions): ChatStreaming {
+  const { user } = useAuth();
   const [agentState, setAgentState] = useState<AgentState>("idle");
   const [toolStatus, setToolStatus] = useState("");
   const [activeToolName, setActiveToolName] = useState("");
-  const mountedRef = useRef(true);
-  const messagesRef = useRef<Message[]>([]);
-  const noteContextRef = useRef(externalNoteContext);
-  noteContextRef.current = externalNoteContext;
-  const searchScopeRef = useRef(searchScope);
-  searchScopeRef.current = searchScope;
-  const toolRegistryRef = useRef<{ key: string; registry: ToolRegistry } | null>(null);
-
-  useEffect(() => {
-    messagesRef.current = messages;
-  }, [messages]);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      ReasoningService.cancelActiveStream();
-    };
+  const optionsRef = useRef<Omit<ChatTurnOptions, "isOwnerCurrent">>({
+    ...options,
+    userName: user?.name ?? null,
+  });
+  optionsRef.current = { ...options, userName: user?.name ?? null };
+  const messagesRef = useRef(options.setMessages);
+  messagesRef.current = options.setMessages;
+  const accountVersionRef = useRef(0);
+  const engineGenerationRef = useRef<number | null>(null);
+  // One engine per account: a turn started before an account change writes nothing after it.
+  const createEngine = useCallback((): ChatTurnEngine => {
+    const accountVersion = accountVersionRef.current;
+    const authGeneration = getAuthRequestContextSnapshot().observedGeneration;
+    engineGenerationRef.current = authGeneration;
+    const isOwnerCurrent = (): boolean =>
+      accountVersion === accountVersionRef.current &&
+      authGeneration === getAuthRequestContextSnapshot().observedGeneration;
+    return createChatTurnEngine(() => ({ ...optionsRef.current, isOwnerCurrent }), {
+      setMessages: (update) => messagesRef.current(update),
+      setAgentState,
+      setToolStatus,
+      setActiveToolName,
+    });
   }, []);
-
-  const cancelStream = useCallback(() => {
-    ReasoningService.cancelActiveStream();
-    setAgentState("idle");
-    setToolStatus("");
-    setActiveToolName("");
-  }, []);
-
-  const sendToAI = useCallback(
-    async (userText: string, allMessages: Message[]) => {
-      setAgentState("thinking");
-
-      const settings = getSettings();
-      const chatAgentMode = settings.chatAgentMode || "openwhispr";
-      const isCloudAgent = chatAgentMode === "openwhispr" && settings.isSignedIn;
-      const isLanAgent = chatAgentMode === "self-hosted" && !!settings.chatAgentRemoteUrl;
-      const isCustomAgent =
-        chatAgentMode === "providers" && settings.chatAgentProvider === "custom";
-      const isLocalProvider =
-        !isEnterpriseProvider(settings.chatAgentProvider) &&
-        ![
-          "openai",
-          "groq",
-          "custom",
-          "anthropic",
-          "gemini",
-          "tinfoil",
-          "openrouter",
-          "corti",
-        ].includes(settings.chatAgentProvider);
-      const localModelCanUseTool =
-        isLocalProvider && estimateModelSizeB(settings.chatAgentModel) >= LOCAL_TOOL_MIN_PARAMS_B;
-      const supportsTools = isCloudAgent || !isLocalProvider || localModelCanUseTool;
-
-      const scope = searchScopeRef.current;
-      let registry: ToolRegistry | null = null;
-      if (supportsTools) {
-        const scopeKey = scope ? `${scope.spaceId}:${scope.folderId ?? ""}` : "";
-        const cacheKey = `${settings.isSignedIn}-${settings.gcalConnected}-${settings.cloudBackupEnabled}-${scopeKey}`;
-        if (toolRegistryRef.current?.key === cacheKey) {
-          registry = toolRegistryRef.current.registry;
-        } else {
-          registry = createToolRegistry({
-            isSignedIn: settings.isSignedIn,
-            gcalConnected: settings.gcalConnected,
-            cloudBackupEnabled: settings.cloudBackupEnabled,
-            searchScope: scope,
-          });
-          toolRegistryRef.current = { key: cacheKey, registry };
-        }
-      }
-
-      const ragContext = await buildRAGContext(userText, scope);
-      const combinedContext = [noteContextRef.current, ragContext].filter(Boolean).join("\n\n");
-      const systemPrompt = getAgentSystemPrompt(
-        registry?.getAll().map((t) => t.name),
-        combinedContext || undefined
-      );
-
-      const llmMessages = [
-        { role: "system", content: systemPrompt },
-        ...allMessages.slice(-20).map((m) => ({ role: m.role, content: m.content })),
-      ];
-
-      const assistantId = crypto.randomUUID();
-      setMessages((prev) => [
-        ...prev,
-        { id: assistantId, role: "assistant", content: "", isStreaming: true },
-      ]);
-      setAgentState("streaming");
-
-      try {
-        let fullContent = "";
-        let stream: AsyncGenerator<AgentStreamChunk>;
-
-        if (isCloudAgent) {
-          const executeToolCall = registry
-            ? async (name: string, argsJson: string) => {
-                const tool = registry.get(name);
-                if (!tool)
-                  return {
-                    data: `Unknown tool: ${name}`,
-                    displayText: t("agentMode.tools.unknownTool", { name }),
-                  };
-                let args: Record<string, unknown>;
-                try {
-                  args = JSON.parse(argsJson);
-                } catch {
-                  return {
-                    data: `Invalid tool arguments for ${name}`,
-                    displayText: t("agentMode.tools.invalidArgs", { name }),
-                  };
-                }
-                const result = await tool.execute(args);
-                const data = result.success
-                  ? typeof result.data === "string"
-                    ? result.data
-                    : JSON.stringify(result.data)
-                  : result.displayText;
-                const metadata =
-                  result.success && result.data && typeof result.data === "object"
-                    ? (result.data as Record<string, unknown> | Array<Record<string, unknown>>)
-                    : undefined;
-                return { data, displayText: result.displayText, metadata };
-              }
-            : undefined;
-
-          stream = ReasoningService.processTextStreamingCloud(llmMessages, {
-            systemPrompt,
-            tools: registry?.getAll().map((t) => ({
-              name: t.name,
-              description: t.description,
-              parameters: t.parameters,
-            })),
-            executeToolCall,
-          });
-        } else {
-          const aiTools = registry?.toAISDKFormat();
-          stream = ReasoningService.processTextStreamingAI(
-            llmMessages,
-            settings.chatAgentModel,
-            settings.chatAgentProvider,
-            {
-              systemPrompt,
-              lanUrl: isLanAgent ? settings.chatAgentRemoteUrl : undefined,
-              baseUrl: isCustomAgent ? settings.chatAgentCloudBaseUrl || undefined : undefined,
-              customApiKey:
-                isCustomAgent || isLanAgent
-                  ? settings.chatAgentCustomApiKey || undefined
-                  : undefined,
-              disableThinking: settings.chatAgentDisableThinking,
-            },
-            aiTools
-          );
-        }
-
-        for await (const chunk of stream) {
-          if (!mountedRef.current) {
-            ReasoningService.cancelActiveStream();
-            break;
-          }
-          if (chunk.type === "content") {
-            fullContent += chunk.text;
-            setMessages((prev) =>
-              prev.map((m) => (m.id === assistantId ? { ...m, content: fullContent } : m))
-            );
-          } else if (chunk.type === "tool_calls") {
-            for (const call of chunk.calls) {
-              setAgentState("tool-executing");
-              setActiveToolName(call.name);
-              setToolStatus(
-                t(`agentMode.tools.${call.name}Status`, { defaultValue: `Using ${call.name}...` })
-              );
-              setMessages((prev) =>
-                prev.map((m) =>
-                  m.id === assistantId
-                    ? {
-                        ...m,
-                        toolCalls: [
-                          ...(m.toolCalls || []),
-                          {
-                            id: call.id,
-                            name: call.name,
-                            arguments: call.arguments,
-                            status: "executing" as const,
-                          },
-                        ],
-                      }
-                    : m
-                )
-              );
-            }
-          } else if (chunk.type === "tool_result") {
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantId && m.toolCalls
-                  ? {
-                      ...m,
-                      toolCalls: m.toolCalls.map((tc) =>
-                        tc.id === chunk.callId
-                          ? {
-                              ...tc,
-                              status: "completed" as const,
-                              result: chunk.displayText,
-                              ...(chunk.metadata ? { metadata: chunk.metadata } : {}),
-                            }
-                          : tc
-                      ),
-                    }
-                  : m
-              )
-            );
-            setAgentState("streaming");
-            setToolStatus("");
-            setActiveToolName("");
-          }
-        }
-
-        setMessages((prev) =>
-          prev.map((m) => (m.id === assistantId ? { ...m, isStreaming: false } : m))
-        );
-
-        const finalMsg = messagesRef.current.find((m) => m.id === assistantId);
-        onStreamComplete?.(assistantId, fullContent, finalMsg?.toolCalls);
-      } catch (error) {
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === assistantId
-              ? {
-                  ...m,
-                  content: `${t("agentMode.chat.errorPrefix")}: ${(error as Error).message}`,
-                  isStreaming: false,
-                }
-              : m
-          )
-        );
-      }
-
+  const engineRef = useRef<ChatTurnEngine | null>(null);
+  if (!engineRef.current) engineRef.current = createEngine();
+  useEffect(() => {
+    const replaceEngine = (): void => {
+      // Fence before aborting: abort listeners can run synchronously.
+      accountVersionRef.current += 1;
+      engineRef.current?.cancel({ explicit: true });
+      engineRef.current = createEngine();
       setAgentState("idle");
       setToolStatus("");
       setActiveToolName("");
-    },
-    [t, setMessages, onStreamComplete]
+    };
+    const unsubscribe = subscribeAuthBoundary(replaceEngine);
+    // The boundary counts changes from now, so one since the engine was made replaces it here.
+    if (engineGenerationRef.current !== getAuthRequestContextSnapshot().observedGeneration)
+      replaceEngine();
+    return unsubscribe;
+  }, [createEngine]);
+  useEffect(() => () => engineRef.current?.cancel({ explicit: false }), []);
+  const sendToAI = useCallback<ChatStreaming["sendToAI"]>(
+    (userText, messages, sendOptions) => engineRef.current!.send(userText, messages, sendOptions),
+    []
   );
-
-  return {
-    agentState,
-    toolStatus,
-    activeToolName,
-    sendToAI,
-    cancelStream,
-  };
+  const cancelStream = useCallback(
+    (cancelOptions?: { explicit?: boolean }): void =>
+      engineRef.current?.cancel({ explicit: cancelOptions?.explicit ?? true }),
+    []
+  );
+  return { agentState, toolStatus, activeToolName, sendToAI, cancelStream };
 }

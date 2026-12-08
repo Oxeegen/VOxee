@@ -1,6 +1,9 @@
 import type { InferenceProvider } from "./types";
-import { wrapCleanupTranscript } from "../../../config/prompts";
+import { appendCleanupSuffixes, wrapCleanupTranscript } from "../../../config/prompts";
+import { getCleanupPromptProfile, runProfiledCleanup } from "../../../config/cleanupPromptProfiles";
+import { useSettingsStore } from "../../../stores/settingsStore";
 import logger from "../../../utils/logger";
+import { buildLocalInferenceError } from "../../../utils/localInferenceError";
 
 export const localProvider: InferenceProvider = {
   id: "local",
@@ -14,7 +17,48 @@ export const localProvider: InferenceProvider = {
 
     logger.logReasoning("LOCAL_IPC_CALL", { model, textLength: text.length });
 
-    const systemPrompt = config.systemPrompt || ctx.getSystemPrompt(agentName);
+    // A fine-tune with its own request shape replaces the shared cleanup prompt
+    // and wrapper for default dictation cleanup; see cleanupPromptProfiles.ts.
+    const profile = getCleanupPromptProfile(model, {
+      ...config,
+      hasCustomCleanupPrompt: !!useSettingsStore.getState().customPrompts.cleanup,
+    });
+    if (profile) {
+      const systemPrompt = profile.appendsCleanupSuffixes
+        ? appendCleanupSuffixes(profile.systemPrompt, {
+            customDictionary: ctx.getCustomDictionary(),
+            language: ctx.getPreferredLanguage(),
+            uiLanguage: ctx.getUiLanguage(),
+            toneStyle: config.toneStyle,
+            cleanupScript: config.cleanupScript,
+          })
+        : profile.systemPrompt;
+      let parts = 0;
+      const cleaned = await runProfiledCleanup(profile, text, async (userContent) => {
+        parts++;
+        const part = await window.electronAPI.processLocalReasoning(userContent, model, agentName, {
+          ...config,
+          systemPrompt,
+          temperature: profile.temperature,
+          disableThinking: true,
+        });
+        if (!part.success) {
+          logger.logReasoning("LOCAL_ERROR", { model, part: parts, error: part.error });
+          throw buildLocalInferenceError(part);
+        }
+        return part.text;
+      });
+      logger.logReasoning("LOCAL_SUCCESS", {
+        model,
+        promptProfile: true,
+        parts,
+        processingTimeMs: Date.now() - startTime,
+        resultLength: cleaned.length,
+      });
+      return cleaned;
+    }
+
+    const systemPrompt = config.systemPrompt || ctx.getSystemPrompt(agentName, config);
     const userContent = config.systemPrompt ? text : wrapCleanupTranscript(text);
     const result = await window.electronAPI.processLocalReasoning(userContent, model, agentName, {
       ...config,
@@ -25,7 +69,7 @@ export const localProvider: InferenceProvider = {
 
     if (!result.success) {
       logger.logReasoning("LOCAL_ERROR", { model, processingTimeMs, error: result.error });
-      throw new Error(result.error);
+      throw buildLocalInferenceError(result);
     }
 
     logger.logReasoning("LOCAL_SUCCESS", {

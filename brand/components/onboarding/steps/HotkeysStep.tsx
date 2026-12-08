@@ -10,14 +10,13 @@ import { useSettingsStore } from "@/stores/settingsStore";
 import { useHotkeyRegistration } from "@/hooks/useHotkeyRegistration";
 import { getDefaultHotkey } from "@/utils/hotkeys";
 
-/** Step 5 — the 5 global hotkeys (registered with the OS, same as Settings). */
+/** Step 5 — the global hotkeys (registered with the OS, same as Settings). The
+ *  chat agent merged into the voice assistant upstream, so it has no own key. */
 export default function HotkeysStep() {
   const { t } = useTranslation();
 
   const dictationKey = useSettingsStore((s) => s.dictationKey);
   const setDictationKey = useSettingsStore((s) => s.setDictationKey);
-  const chatAgentKey = useSettingsStore((s) => s.chatAgentKey);
-  const setChatAgentKey = useSettingsStore((s) => s.setChatAgentKey);
   const voiceAgentKey = useSettingsStore((s) => s.voiceAgentKey);
   const setVoiceAgentKey = useSettingsStore((s) => s.setVoiceAgentKey);
   const translationKey = useSettingsStore((s) => s.translationKey);
@@ -49,13 +48,6 @@ export default function HotkeysStep() {
       value: dictationKey || getDefaultHotkey(),
       onChange: (list: string) => registerDictation(list),
       required: true,
-    },
-    {
-      id: "agent",
-      label: t("brand.onboarding.hotkeys.agent", { defaultValue: "Chat agent" }),
-      value: chatAgentKey,
-      onChange: (list: string) => setChatAgentKey(list),
-      onClear: () => setChatAgentKey(""),
     },
     {
       id: "voiceAgent",

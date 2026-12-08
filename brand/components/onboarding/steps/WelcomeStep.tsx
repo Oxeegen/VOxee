@@ -1,5 +1,5 @@
 import { useTranslation } from "react-i18next";
-import { Mic, Sparkles, Bot, Languages, Users, FileText } from "lucide-react";
+import { Mic, Sparkles, WandSparkles as Bot, Languages, Users, FileText } from "@/components/icons";
 import { BRAND } from "@brand/config/brand";
 
 /** Step 0 — welcome + a short feature overview. */

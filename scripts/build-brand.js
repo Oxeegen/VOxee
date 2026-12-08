@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Branded, unsigned, slimmed build. Target platform is the first CLI arg
- * (`win` | `linux`, default `win`) — see `build:win:brand` / `build:linux:brand`.
+ * (`win` | `msi` | `linux`, default `win`) — see `build:win:brand` / `build:linux:brand`.
  *
  * MUST run on a native host of the target OS (e.g. Windows on a C:\ path, not a
  * WSL/UNC mount): native modules (better-sqlite3) and the bundler binaries
@@ -45,6 +45,13 @@ const debug = args.includes("--debug");
 // upload); everything else (model runtimes) is stashed out.
 const TARGETS = {
   win: { ebFlag: "--win", icon: "voxee.ico", keep: /^(windows-|yt-dlp|nircmd\.exe$)/i },
+  // Per-machine .msi for VDI / GPO / Intune: stamped so the app never updates
+  // itself (administrators redeploy), see src/updater.js and brand/msi/.
+  msi: {
+    ebFlag: "--win msi -c.extraMetadata.voxeeInstaller=msi",
+    icon: "voxee.ico",
+    keep: /^(windows-|yt-dlp|nircmd\.exe$)/i,
+  },
   linux: { ebFlag: "--linux AppImage", icon: "voxee.png", keep: /^(linux-|yt-dlp)/i },
 };
 const target = Object.keys(TARGETS).find((t) => args.includes(t)) || "win";

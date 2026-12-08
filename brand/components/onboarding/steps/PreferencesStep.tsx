@@ -1,5 +1,5 @@
 import { useTranslation } from "react-i18next";
-import { Sun, Moon, Monitor } from "lucide-react";
+import { Sun, Moon, Monitor } from "@/components/icons";
 import {
   SectionHeader,
   SettingsPanel,

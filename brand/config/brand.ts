@@ -77,8 +77,12 @@ export interface BrandConfig {
   panelStartPosition: "bottom-right" | "center" | "bottom-left";
   /** Theme values. */
   theme: BrandTheme;
-  /** Auto-update feed. feedUrl null => updates disabled. */
-  update: { feedUrl: string | null };
+  /**
+   * Auto-update. `enabled:false` disables updates entirely. A non-null `feedUrl`
+   * uses a generic electron-updater server; otherwise updates come from this
+   * fork's GitHub releases (`owner`/`repo`), whose notes feed the changelog.
+   */
+  update: { enabled: boolean; feedUrl: string | null; owner: string; repo: string };
   /** External URLs. null => hidden / not applicable. */
   urls: {
     docs: string | null;
@@ -110,7 +114,8 @@ const SCOPE_ENV_SUFFIX: Record<BrandModelScope, string> = {
   chatIntelligence: "CHAT_INTELLIGENCE",
 };
 
-const env = import.meta.env as unknown as Record<string, string | undefined>;
+// `import.meta.env` only exists under Vite; plain Node (tests, main process) sees undefined.
+const env = (import.meta.env ?? {}) as unknown as Record<string, string | undefined>;
 
 function applyEnvOverrides(config: BrandConfig): BrandConfig {
   const regions = {} as Record<BrandRegionId, BrandRegion>;

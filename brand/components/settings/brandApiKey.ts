@@ -1,7 +1,7 @@
 import { useSettingsStore, setResolvedLLMConfig } from "@/stores/settingsStore";
 import type { InferenceScope } from "@/config/inferenceScopes";
 import { getBrandRegionModelConfig } from "@brand/config/brand";
-import type { BrandRegionId } from "@brand/config/brand";
+import type { BrandModelScope, BrandRegionId } from "@brand/config/brand";
 import { getStoredBrandChoice, setStoredBrandChoice } from "./brandChoice";
 
 /**
@@ -18,7 +18,7 @@ type Store = ReturnType<typeof useSettingsStore.getState>;
 
 // brandChoice id -> setter for that scope's custom API key. Transcription
 // contexts (dictation/meeting/upload) share the single customTranscriptionApiKey.
-const SCOPE_KEY_SETTERS: Record<string, (s: Store, key: string) => void> = {
+export const SCOPE_KEY_SETTERS: Record<string, (s: Store, key: string) => void> = {
   dictationCleanup: (s, k) => s.setCleanupCustomApiKey(k),
   dictationAgent: (s, k) => s.setDictationAgentCustomApiKey(k),
   chatIntelligence: (s, k) => s.setChatAgentCustomApiKey(k),
@@ -46,7 +46,8 @@ export async function setOxeegenRegionKey(region: BrandRegionId, key: string): P
   }
 }
 
-const LLM_SCOPES: InferenceScope[] = [
+// LLM scopes that have a brand model (the optional vision scope has none).
+const LLM_SCOPES: Extract<InferenceScope, BrandModelScope>[] = [
   "dictationCleanup",
   "dictationAgent",
   "chatIntelligence",

@@ -16,12 +16,12 @@ test("meeting AEC helper spawn sets windowsHide", () => {
 });
 
 test("text edit monitor spawns set windowsHide", () => {
-  assert.equal(hiddenSpawnCount(read("src/helpers/textEditMonitor.js")), 2);
+  assert.equal(hiddenSpawnCount(read("src/helpers/textEditMonitor.js")), 3);
 });
 
 test("Windows mic-listener spawn sets windowsHide", () => {
   assert.match(
     read("src/helpers/audioActivityDetector.js"),
-    /args: \["--exclude-pid"[^{}]*\{[^{}]*windowsHide: true/
+    /args: \[\][^{}]*options: \{ stdio: \["pipe", "pipe", "pipe"\], windowsHide: true \}/
   );
 });

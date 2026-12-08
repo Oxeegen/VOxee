@@ -1,3 +1,9 @@
+const {
+  runLocalModelOperation,
+  assertLocalModelOperation,
+  bindLocalModelDownload,
+  isLocalModelPolicyRefusal,
+} = require("./localModelPolicyGate");
 const path = require("path");
 const fs = require("fs");
 const { promises: fsPromises } = require("fs");
@@ -9,16 +15,51 @@ const {
   checkDiskSpace,
 } = require("./downloadUtils");
 
-const modelRegistryData = require("../models/modelRegistryData.json");
+const { registryData: modelRegistryData } = require("../models/registryData.js");
 const LlamaServerManager = require("./llamaServer");
 const debugLogger = require("./debugLogger");
+const { rememberInstalledModel, forgetInstalledModels } = require("./installedModels");
+const { readGgufMetadataFromFile } = require("./ggufMetadata");
+const {
+  estimateTokens,
+  kvBytesPerToken,
+  resolveContextCeiling,
+  resolveContextSize,
+  BASELINE_CONTEXT_SIZE,
+} = require("./llamaContextPolicy");
+
+// start() refused to touch the running server: it was busy, or the caller gave up.
+const SERVER_LEFT_ALONE_CODES = new Set(["LOCAL_MODEL_BUSY", "LOCAL_MODEL_CANCELLED"]);
 
 const MIN_FILE_SIZE = 1_000_000; // 1MB minimum for valid model files
+// Room a download reserves: the model file(s) plus headroom.
+const LLM_DISK_SPACE_FACTOR = 1.2;
 
-// Bounds the KV cache — registry contextLength is the full trained context
-// (128K+), which can exceed total RAM (#1203). Uniform for all start paths:
-// start() won't restart a ready server when only options change.
-const SERVER_CONTEXT_SIZE = 16384;
+// The context every server still STARTS at. Requests that need more grow it
+// on demand, bounded by a per-machine, per-model ceiling (llamaContextPolicy).
+// Keeping the starting value at the historical constant means prewarm, chat
+// and every short request behave exactly as they did before #2142.
+const SERVER_CONTEXT_SIZE = BASELINE_CONTEXT_SIZE;
+
+// Slack on top of the output reservation, for tokenizer drift and llama.cpp's
+// own bookkeeping.
+const CONTEXT_RESERVE_TOKENS = 512;
+
+// Context a request must leave free for its own answer. Derived in one place
+// so the size the window is chosen for and the size it is checked against can
+// never drift apart.
+const reserveFor = (maxTokens) => maxTokens + CONTEXT_RESERVE_TOKENS;
+
+// Only measure the prompt exactly when the estimate lands within this factor
+// of the running window. Below that the answer cannot change, and dictation
+// should not pay two HTTP round trips to learn nothing.
+const PREFLIGHT_MEASURE_FACTOR = 2;
+
+// The smallest answer still worth generating when the prompt has crowded the
+// window. Matches the historical floor of calculateMaxTokens, so a request
+// that gets trimmed to this is no smaller than the smallest one the app has
+// ever made. Below it, refusing beats handing back a sentence and a half.
+const MIN_OUTPUT_TOKENS = 512;
 
 function getLocalProviders() {
   return modelRegistryData.localProviders || [];
@@ -44,6 +85,7 @@ class ModelManager {
     this.modelsDir = null;
     this.downloadProgress = new Map();
     this.activeDownloads = new Map();
+    this.downloadReservations = new Map();
     this.activeRequests = new Map(); // Track HTTP requests for cancellation
     this.downloadLifecycleVersion = 0;
     this.serverManager = new LlamaServerManager();
@@ -78,10 +120,8 @@ class ModelManager {
   }
 
   getModelsDir() {
-    const os = require("os");
-    // Use os.homedir() as fallback if app.getPath fails
-    const homeDir = app.isReady() ? app.getPath("home") : os.homedir();
-    return path.join(homeDir, ".cache", "openwhispr", "models");
+    const { getCacheRoot } = require("./modelDirUtils");
+    return path.join(getCacheRoot(), "models");
   }
 
   async ensureModelsDirExists() {
@@ -206,14 +246,92 @@ class ModelManager {
     };
   }
 
-  async serverStartOptions(modelInfo) {
-    const options = this.serverOptions(modelInfo);
+  async serverStartOptions(modelInfo, overrides = {}) {
+    const options = { ...this.serverOptions(modelInfo), ...overrides };
     const draftPath = await this.resolveDraftPath(modelInfo.model);
-    if (draftPath) options.draftModelPath = draftPath;
+    if (draftPath) {
+      options.draftModelPath = draftPath;
+      if (modelInfo.model.draftSpecType) {
+        options.draftSpecType = modelInfo.model.draftSpecType;
+      }
+    }
+    if (
+      options.speculativePromptLookup === undefined &&
+      (!draftPath || options.draftSpecType === "draft-dflash")
+    ) {
+      options.speculativePromptLookup = true;
+    }
     return options;
   }
 
+  // Seam so the ceiling can be exercised for any machine size in tests.
+  _systemMemoryBytes() {
+    return require("os").totalmem();
+  }
+
+  /**
+   * The largest context this machine may give this model, and the prompt-cache
+   * bound that goes with it. Memoized per model file: it reads a few MiB off
+   * the front of the GGUF, so it must not sit on the hot path.
+   */
+  async contextCeiling(modelInfo, modelPath) {
+    if (this._contextCeilingCache?.modelPath === modelPath) {
+      return this._contextCeilingCache.value;
+    }
+
+    const metadata = await readGgufMetadataFromFile(modelPath);
+    const sizeOf = async (filePath) => {
+      if (!filePath) return 0;
+      try {
+        return (await fsPromises.stat(filePath)).size;
+      } catch {
+        return 0;
+      }
+    };
+
+    const value = resolveContextCeiling({
+      totalMemoryBytes: this._systemMemoryBytes(),
+      weightsBytes: await sizeOf(modelPath),
+      draftWeightsBytes: await sizeOf(await this.resolveDraftPath(modelInfo.model)),
+      kvBytesPerToken: kvBytesPerToken(metadata),
+      hasRecurrentState: metadata?.hasRecurrentState,
+      // The GGUF is the file llama.cpp actually loads, so it outranks the
+      // registry, which is wrong for at least the qwen2.5-7b entries.
+      trainedContextTokens: metadata?.contextLength || modelInfo.model.contextLength || 0,
+      // Anywhere but Apple Silicon the GPU may have its own memory that we do
+      // not probe, so the system-RAM budget alone is not a safe bound. Stay
+      // modest and let the GPU fallback ladder handle the rest. Intel Macs
+      // count: a discrete Radeon has a few GB of its own, and the darwin start
+      // path has no reduced-context rung to catch an over-sized window.
+      discreteGpuUnverified: process.platform !== "darwin" || process.arch !== "arm64",
+    });
+
+    debugLogger.info("Resolved llama-server context ceiling", {
+      model: modelInfo.model.id,
+      architecture: metadata?.architecture ?? null,
+      kvBytesPerToken: kvBytesPerToken(metadata),
+      ...value,
+    });
+
+    this._contextCeilingCache = { modelPath, value };
+    return value;
+  }
+
+  getReservedDownloadBytes() {
+    let reserved = 0;
+    for (const [modelId, bytes] of this.downloadReservations) {
+      reserved += Math.max(0, bytes - (this.downloadProgress.get(modelId)?.downloadedSize || 0));
+    }
+    return reserved;
+  }
+
   async downloadModel(modelId, onProgress) {
+    return runLocalModelOperation(this, "llm", modelId, () =>
+      this._policyAllowedDownloadModel(modelId, onProgress)
+    );
+  }
+
+  async _policyAllowedDownloadModel(modelId, onProgress) {
     this.ensureInitialized();
     const modelInfo = this.findModelById(modelId);
     if (!modelInfo) {
@@ -224,20 +342,21 @@ class ModelManager {
     const modelPath = path.join(this.modelsDir, model.fileName);
 
     if (await this.checkModelValid(modelPath)) {
+      rememberInstalledModel("localProviders", provider.id, modelId);
       return modelPath;
     }
 
-    if (this.activeDownloads.size > 0) {
-      const activeModelId = this.activeDownloads.keys().next().value;
-      throw new ModelError("A model is already being downloaded", "DOWNLOAD_IN_PROGRESS", {
+    if (this.activeDownloads.has(modelId)) {
+      throw new ModelError("Model is already being downloaded", "DOWNLOAD_IN_PROGRESS", {
         modelId,
-        activeModelId,
       });
     }
 
+    // Binding refuses a revoked lease, so it goes before anything takes the slot.
+    const { signal, abort } = createDownloadSignal();
+    const unbindPolicy = bindLocalModelDownload(this, abort);
     this.activeDownloads.set(modelId, true);
     this.downloadLifecycleVersion += 1;
-    const { signal, abort } = createDownloadSignal();
     this.activeRequests.set(modelId, { abort });
 
     try {
@@ -250,13 +369,15 @@ class ModelManager {
         requiredBytes += model.draftSizeBytes;
       }
       if (requiredBytes > 0) {
-        const spaceCheck = await checkDiskSpace(this.modelsDir, requiredBytes * 1.2);
+        this.downloadReservations.set(modelId, requiredBytes * LLM_DISK_SPACE_FACTOR);
+        const reservedBytes = this.getReservedDownloadBytes();
+        const spaceCheck = await checkDiskSpace(this.modelsDir, reservedBytes);
         if (!spaceCheck.ok) {
           throw new ModelError(
-            `Not enough disk space. Need ~${Math.round((requiredBytes * 1.2) / 1_000_000)}MB, ` +
+            `Not enough disk space. Need ~${Math.round(reservedBytes / 1_000_000)}MB, ` +
               `only ${Math.round(spaceCheck.availableBytes / 1_000_000)}MB available.`,
             "INSUFFICIENT_DISK_SPACE",
-            { required: requiredBytes, available: spaceCheck.availableBytes }
+            { required: reservedBytes, available: spaceCheck.availableBytes }
           );
         }
       }
@@ -282,8 +403,10 @@ class ModelManager {
         if (onProgress) onProgress(progress, combined, combinedTotal);
       };
 
+      assertLocalModelOperation(this);
       await sharedDownloadFile(downloadUrl, modelPath, {
         signal,
+        expectedSha256: model.sha256,
         onProgress: hasDrafter
           ? (downloadedBytes) => emitCombined(downloadedBytes)
           : (downloadedBytes, totalBytes) => {
@@ -315,8 +438,10 @@ class ModelManager {
       if (hasDrafter) {
         const draftPath = path.join(this.modelsDir, model.draftFileName);
         try {
+          assertLocalModelOperation(this);
           await sharedDownloadFile(this.getDraftDownloadUrl(provider, model), draftPath, {
             signal,
+            expectedSha256: model.draftSha256,
             onProgress: (downloadedBytes) => emitCombined(stats.size + downloadedBytes),
           });
           const draftStats = await fsPromises.stat(draftPath);
@@ -326,6 +451,7 @@ class ModelManager {
           }
         } catch (draftError) {
           await fsPromises.unlink(draftPath).catch(() => {});
+          if (draftError.isAbort || isLocalModelPolicyRefusal(draftError)) throw draftError;
           debugLogger.warn("MTP drafter download failed, keeping model without it", {
             modelId,
             error: draftError.message,
@@ -333,6 +459,7 @@ class ModelManager {
         }
       }
 
+      rememberInstalledModel("localProviders", provider.id, modelId);
       return modelPath;
     } catch (error) {
       if (error.isAbort) {
@@ -343,6 +470,11 @@ class ModelManager {
           statusCode: error.statusCode,
         });
       }
+      if (error.code === "ERR_MODEL_INTEGRITY") {
+        throw new ModelError(`Download corrupted: ${error.message}`, "INTEGRITY_ERROR", {
+          error: error.message,
+        });
+      }
       if (!(error instanceof ModelError)) {
         throw new ModelError(`Network error: ${error.message}`, "NETWORK_ERROR", {
           error: error.message,
@@ -350,22 +482,24 @@ class ModelManager {
       }
       throw error;
     } finally {
+      unbindPolicy();
       if (this.activeDownloads.delete(modelId)) {
         this.downloadLifecycleVersion += 1;
       }
       this.activeRequests.delete(modelId);
       this.downloadProgress.delete(modelId);
+      this.downloadReservations.delete(modelId);
     }
   }
 
   getDownloadUrl(provider, model) {
     const baseUrl = provider.baseUrl || "https://huggingface.co";
-    return `${baseUrl}/${model.hfRepo}/resolve/main/${model.fileName}`;
+    return `${baseUrl}/${model.hfRepo}/resolve/${model.revision || "main"}/${model.fileName}`;
   }
 
   getDraftDownloadUrl(provider, model) {
     const baseUrl = provider.baseUrl || "https://huggingface.co";
-    return `${baseUrl}/${model.draftHfRepo}/resolve/main/${model.draftFileName}`;
+    return `${baseUrl}/${model.draftHfRepo}/resolve/${model.draftRevision || "main"}/${model.draftFileName}`;
   }
 
   modelHasDrafter(model) {
@@ -410,6 +544,7 @@ class ModelManager {
       const draftPath = path.join(this.modelsDir, modelInfo.model.draftFileName);
       await fsPromises.unlink(draftPath).catch(() => {});
     }
+    forgetInstalledModels("localProviders", modelInfo.provider.id, modelId);
   }
 
   async deleteAllModels() {
@@ -430,6 +565,7 @@ class ModelManager {
           }
         }
       }
+      forgetInstalledModels("localProviders");
     } catch (error) {
       throw new ModelError(
         `Failed to delete models directory: ${error.message}`,
@@ -441,7 +577,130 @@ class ModelManager {
     }
   }
 
+  /**
+   * Make sure the prompt actually fits the running window, growing it once if
+   * it does not, trading output room for the prompt if it still does not, and
+   * refusing only when no usable answer is left.
+   *
+   * The estimate above only picks a starting size. This is where the decision
+   * becomes exact, because a wrong guess here is the bug: llama-server answers
+   * an overlong prompt with a 400 whose JSON body used to reach the user.
+   *
+   * Returns the output allowance the request should actually be sent with.
+   */
+  async _ensurePromptFits({
+    modelInfo,
+    messages,
+    options,
+    estimatedTokens,
+    maxTokens,
+    contextFloor,
+    ceilingFor,
+    startServer,
+  }) {
+    const reserveTokens = reserveFor(maxTokens);
+    const running = this.serverManager.contextSize || contextFloor;
+
+    // Comfortably inside the window: measuring cannot change the outcome, and
+    // every dictation would otherwise pay for two HTTP round trips.
+    if ((estimatedTokens + reserveTokens) * PREFLIGHT_MEASURE_FACTOR <= running) return maxTokens;
+
+    const usable = (await this.serverManager.usableContextSize()) ?? running;
+    options.signal?.throwIfAborted();
+    const exactTokens = await this.serverManager.countPromptTokens(messages, {
+      disableThinking: options.disableThinking,
+      signal: options.signal,
+    });
+
+    // A measurement we could not take must never fail the request; the
+    // estimate already sized the window, and an overflow would still surface
+    // as a typed error from llama-server itself.
+    if (exactTokens === null) {
+      debugLogger.warn("Could not measure prompt tokens; proceeding on the estimate", {
+        model: modelInfo.model.id,
+        estimatedTokens,
+      });
+      return maxTokens;
+    }
+
+    const neededTokens = exactTokens + reserveTokens;
+    if (neededTokens <= usable) return maxTokens;
+
+    const { ceiling: maxContext } = await ceilingFor();
+    options.signal?.throwIfAborted();
+    const grown = resolveContextSize({
+      needed: neededTokens,
+      floor: contextFloor,
+      ceiling: maxContext,
+    });
+
+    if (grown > usable) await startServer(grown);
+    options.signal?.throwIfAborted();
+
+    const nowUsable =
+      (await this.serverManager.usableContextSize()) ?? this.serverManager.contextSize ?? grown;
+    if (neededTokens <= nowUsable) return maxTokens;
+
+    // The window is as big as this machine allows and the prompt still does not
+    // leave room for the answer we wanted. But llama-server rejects only a
+    // prompt that fills the window on its own (`n_tokens >= n_ctx`) —
+    // overrunning during generation just ends the reply with finish_reason
+    // "length" — so a shorter answer is still a real answer, and refusing one
+    // the user could have had is the regression this preflight would otherwise
+    // introduce (#2142).
+    //
+    // No `- CONTEXT_RESERVE_TOKENS` here: that slack absorbs drift in the
+    // *estimate* that sized the window, while this is an exact count of the
+    // exact prompt. The MIN_OUTPUT_TOKENS floor below already keeps the prompt
+    // clear of the edge by the same margin, so charging it twice would only
+    // shorten the answer.
+    // A caller that refuses window clips still gets no partial answer: a reply
+    // that fills the trimmed allowance is refused after inference.
+    const acceptsShorterOutput =
+      !options.requireCompleteOutput || options.refuseClippedByWindow === true;
+    const affordableOutput = nowUsable - exactTokens;
+    if (acceptsShorterOutput && affordableOutput >= MIN_OUTPUT_TOKENS) {
+      debugLogger.info("Trimming the output allowance to fit the context window", {
+        model: modelInfo.model.id,
+        requested: maxTokens,
+        granted: affordableOutput,
+        promptTokens: exactTokens,
+        contextSize: nowUsable,
+      });
+      return affordableOutput;
+    }
+
+    // Either nothing usable is left, or the caller cannot accept a partial
+    // answer at all (a selection edit replaces the user's own text, so half of
+    // one is worse than none).
+    throw new ModelError(
+      `This content needs about ${neededTokens} tokens of context, but ${modelInfo.model.name} can only use ${nowUsable} on this computer.`,
+      "CONTEXT_TOO_LARGE",
+      {
+        modelId: modelInfo.model.id,
+        modelName: modelInfo.model.name,
+        neededTokens,
+        maxContextTokens: nowUsable,
+      }
+    );
+  }
+
   async runInference(modelId, prompt, options = {}) {
+    return runLocalModelOperation(
+      this,
+      "llm",
+      modelId,
+      () =>
+        this.serverManager.withInferenceReservation(options.signal, (reservation) =>
+          this._policyAllowedRunInference(modelId, prompt, options, reservation)
+        ),
+      { onAbort: () => this.cancelInference() }
+    );
+  }
+
+  async _policyAllowedRunInference(modelId, prompt, requestOptions, reservation) {
+    const options = { ...requestOptions, signal: reservation.signal };
+    options.signal?.throwIfAborted();
     this.ensureInitialized();
     const startTime = Date.now();
     debugLogger.logReasoning("INFERENCE_START", {
@@ -481,28 +740,178 @@ class ModelManager {
       );
     }
 
-    // Start/restart server if needed or if model changed
-    if (!this.serverManager.ready || this.currentServerModelId !== modelId) {
-      debugLogger.logReasoning("INFERENCE_STARTING_SERVER", {
-        currentModel: this.currentServerModelId,
-        requestedModel: modelId,
-        serverReady: this.serverManager.ready,
-      });
-
-      await this.serverManager.start(modelPath, await this.serverStartOptions(modelInfo));
-      this.currentServerModelId = modelId;
-
-      debugLogger.logReasoning("INFERENCE_SERVER_STARTED", {
-        port: this.serverManager.port,
-        model: modelId,
-      });
-    }
-
     // Build messages for chat completion
     const messages = [
       { role: "system", content: options.systemPrompt || "" },
       { role: "user", content: prompt },
     ];
+
+    const maxTokens = options.maxTokens ?? 512;
+    // Whatever the prompt needs, plus room for the reply. The output reserve
+    // is part of the context budget, not on top of it.
+    const reserveTokens = reserveFor(maxTokens);
+    const estimatedTokens = estimateTokens(options.systemPrompt || "") + estimateTokens(prompt);
+    // A caller may ask for a larger floor (selection editing does); it can
+    // raise the floor but never breach the ceiling.
+    const contextFloor = Math.max(SERVER_CONTEXT_SIZE, options.contextSize || 0);
+
+    let ceiling = null;
+    const ceilingFor = async () => {
+      if (ceiling === null) ceiling = await this.contextCeiling(modelInfo, modelPath);
+      return ceiling;
+    };
+
+    let targetContextSize = contextFloor;
+    // A raised floor has to clear the ceiling too, or a caller asking for a
+    // window the machine cannot afford reopens #1203. The baseline floor needs
+    // no check, which is what keeps the GGUF read off the short-request path.
+    if (contextFloor > SERVER_CONTEXT_SIZE || estimatedTokens + reserveTokens > contextFloor) {
+      const { ceiling: maxContext } = await ceilingFor();
+      targetContextSize = resolveContextSize({
+        needed: estimatedTokens + reserveTokens,
+        floor: contextFloor,
+        ceiling: maxContext,
+      });
+    }
+
+    // The smallest window this machine has already refused for this model,
+    // whether by failing to start or by quietly loading something smaller.
+    // Retrying it would cost a second model load to learn the same thing.
+    let smallestRefusedContextSize = Infinity;
+    const refuse = (size) => {
+      smallestRefusedContextSize = Math.min(smallestRefusedContextSize, size);
+    };
+
+    const startServer = async (contextSize) => {
+      if (this.serverManager.ready && contextSize >= smallestRefusedContextSize) return;
+
+      const { cacheRamMiB } = ceiling ?? {};
+      // Only a live server already serving THIS model has a window worth
+      // coming back to. contextSize outlives a crash — llamaServer clears it
+      // in stop() alone, not when a process dies or a health check trips — and
+      // another model's window says nothing about this one.
+      const restorableContextSize =
+        this.serverManager.ready &&
+        this.serverManager.process &&
+        this.currentServerModelId === modelId
+          ? this.serverManager.contextSize
+          : null;
+      const startAt = async (size) => {
+        const startOptions = await this.serverStartOptions(modelInfo, {
+          contextSize: size,
+          cacheRamMiB,
+          busyWaitMs: options.busyWaitMs,
+          signal: options.signal,
+        });
+        options.signal?.throwIfAborted();
+        // An exact token count can require a larger window. Give up the old
+        // process before asking the scheduler to replace it.
+        reservation.release();
+        return this.serverManager.start(modelPath, startOptions);
+      };
+      // llama.cpp's startup dump is the diagnostic, so it goes to the log here
+      // and nowhere else: details crosses IPC to the renderer, which neither
+      // reads it nor should carry a stderr blob and absolute model paths.
+      const unavailable = (cause) => {
+        debugLogger.error("llama-server could not be started", {
+          model: modelId,
+          contextSize,
+          error: cause.message,
+        });
+        return new ModelError(
+          `${modelInfo.model.name} could not be started on this computer.`,
+          "LOCAL_SERVER_UNAVAILABLE",
+          { modelId, modelName: modelInfo.model.name }
+        );
+      };
+
+      try {
+        await startAt(contextSize);
+        // The GPU ladder can load a smaller window than it was asked for
+        // without ever throwing. Recording that is what stops the preflight
+        // asking for the same window again and paying a second model load to
+        // be stepped down again.
+        if (this.serverManager.contextSize < contextSize) refuse(contextSize);
+      } catch (error) {
+        // The running server was left alone, which says nothing about this window.
+        if (isLocalModelPolicyRefusal(error) || SERVER_LEFT_ALONE_CODES.has(error.code)) {
+          throw error;
+        }
+        options.signal?.throwIfAborted();
+        refuse(contextSize);
+        // start() stops the running server before it spawns, so a grow that
+        // dies has already taken a working window with it. Come back at the
+        // one that worked rather than leaving the user with no local model.
+        if (!restorableContextSize || restorableContextSize >= contextSize) {
+          throw unavailable(error);
+        }
+
+        debugLogger.warn("llama-server failed to grow; restoring the previous context", {
+          model: modelId,
+          attempted: contextSize,
+          restoring: restorableContextSize,
+          error: error.message,
+        });
+        try {
+          await startAt(restorableContextSize);
+        } catch (restoreError) {
+          if (
+            isLocalModelPolicyRefusal(restoreError) ||
+            SERVER_LEFT_ALONE_CODES.has(restoreError.code)
+          ) {
+            throw restoreError;
+          }
+          throw unavailable(restoreError);
+        }
+      }
+      reservation.acquire(modelPath);
+      this.currentServerModelId = modelId;
+    };
+
+    // Start/restart the server if needed, if the model changed, or if this
+    // request needs a bigger window than the running one has.
+    if (
+      !this.serverManager.ready ||
+      this.serverManager.startupPromise ||
+      this.serverManager.modelPath !== modelPath ||
+      this.currentServerModelId !== modelId ||
+      targetContextSize > (this.serverManager.contextSize || SERVER_CONTEXT_SIZE)
+    ) {
+      debugLogger.logReasoning("INFERENCE_STARTING_SERVER", {
+        currentModel: this.currentServerModelId,
+        requestedModel: modelId,
+        serverReady: this.serverManager.ready,
+        contextSize: targetContextSize,
+      });
+
+      await startServer(targetContextSize);
+      options.signal?.throwIfAborted();
+
+      debugLogger.logReasoning("INFERENCE_SERVER_STARTED", {
+        port: this.serverManager.port,
+        model: modelId,
+        contextSize: this.serverManager.contextSize,
+      });
+    } else {
+      reservation.acquire(modelPath);
+    }
+
+    const grantedMaxTokens = await this._ensurePromptFits({
+      modelInfo,
+      messages,
+      options,
+      estimatedTokens,
+      maxTokens,
+      contextFloor,
+      ceilingFor,
+      startServer,
+    });
+    options.signal?.throwIfAborted();
+
+    // The preflight shrank the reply to make room for the prompt. A reply that
+    // fills that allowance was cut short by the window, not by the caller's cap,
+    // and a caller that can split its material would rather be refused.
+    const refuseWindowClip = options.refuseClippedByWindow === true && grantedMaxTokens < maxTokens;
 
     debugLogger.logReasoning("INFERENCE_SENDING_REQUEST", {
       messageCount: messages.length,
@@ -513,8 +922,13 @@ class ModelManager {
     try {
       const result = await this.serverManager.inference(messages, {
         temperature: options.temperature ?? 0.7,
-        max_tokens: options.maxTokens ?? 512,
+        // The preflight may have traded output room for prompt room; sending
+        // the original value would put the request back over the window.
+        max_tokens: grantedMaxTokens,
         disableThinking: options.disableThinking,
+        requireCompleteOutput: options.requireCompleteOutput || refuseWindowClip,
+        responseFormat: options.responseFormat,
+        signal: options.signal,
       });
 
       const totalTime = Date.now() - startTime;
@@ -531,6 +945,27 @@ class ModelManager {
         totalTimeMs: totalTime,
         error: error.message,
       });
+      if (refuseWindowClip && error.code === "OUTPUT_TRUNCATED") {
+        throw new ModelError(
+          `${modelInfo.model.name} ran out of context before the reply was complete.`,
+          "CONTEXT_TOO_LARGE",
+          { modelId, modelName: modelInfo.model.name, neededTokens: null, maxContextTokens: null }
+        );
+      }
+      // A typed failure (a context overflow, say) must keep its identity, or
+      // the renderer cannot translate it and the user sees raw server text.
+      if (
+        ["CONTEXT_TOO_LARGE", "OUTPUT_TRUNCATED", "OUTPUT_COMPLETION_UNVERIFIED"].includes(
+          error.code
+        )
+      ) {
+        throw new ModelError(error.message, error.code, {
+          modelId,
+          modelName: modelInfo.model.name,
+          neededTokens: error.neededTokens ?? null,
+          maxContextTokens: error.maxContextTokens ?? null,
+        });
+      }
       throw new ModelError(`Inference failed: ${error.message}`, "INFERENCE_FAILED", {
         error: error.message,
       });
@@ -542,12 +977,59 @@ class ModelManager {
     this.currentServerModelId = null;
   }
 
+  async stopServerWhenIdle(options) {
+    if (await this.serverManager.stopWhenIdle(options)) this.currentServerModelId = null;
+  }
+
   getServerStatus() {
     return this.serverManager.getStatus();
   }
 
-  async prewarmServer(modelId) {
-    if (!modelId) return false;
+  cancelInference() {
+    this.serverManager.cancelInference();
+  }
+
+  async prewarmServer(modelId, dictationSignal, systemPrompt) {
+    try {
+      return await runLocalModelOperation(
+        this,
+        "llm",
+        modelId,
+        () => this._policyAllowedPrewarmServer(modelId, dictationSignal, systemPrompt),
+        {
+          memoryOnly: true,
+          // The pre-warm may be checking whether another model is answering, so
+          // only a server that is, or is becoming, this model is stopped.
+          onAbort: () => {
+            const modelInfo = this.findModelById(modelId);
+            if (!modelInfo) return;
+            return this.serverManager.stopIfServing(
+              path.join(this.modelsDir, modelInfo.model.fileName)
+            );
+          },
+        }
+      );
+    } catch (error) {
+      if (error.code === "POLICY_UNRESOLVABLE" && !dictationSignal?.aborted) {
+        this.localModelPolicy?.runOnceVerdictSettles(() => {
+          if (dictationSignal?.aborted) return;
+          // The launch warm-up is redundant once a request starts. An active
+          // recording still needs to hold a matching server through cleanup.
+          if (!dictationSignal && (this.serverManager.ready || this.serverManager.startupPromise))
+            return;
+          this.prewarmServer(modelId, dictationSignal, systemPrompt).catch((resumeError) => {
+            debugLogger.warn("Resumed llama-server pre-warm failed", {
+              error: resumeError.message,
+            });
+          });
+        });
+      }
+      throw error;
+    }
+  }
+
+  async _policyAllowedPrewarmServer(modelId, dictationSignal, systemPrompt) {
+    if (!modelId || dictationSignal?.aborted) return false;
     this.ensureInitialized();
 
     const modelInfo = this.findModelById(modelId);
@@ -559,11 +1041,25 @@ class ModelManager {
     if (!this.serverManager.isAvailable()) return false;
 
     try {
-      await this.serverManager.start(modelPath, await this.serverStartOptions(modelInfo));
+      // Nobody is waiting on a pre-warm, so it never gets in an answer's way.
+      const options = await this.serverStartOptions(modelInfo, { busyWaitMs: 0 });
+      if (dictationSignal?.aborted) return false;
+      await this.serverManager.start(modelPath, {
+        ...options,
+        prewarm: dictationSignal ? "dictation" : "background",
+        signal: dictationSignal,
+      });
       this.currentServerModelId = modelId;
+      if (dictationSignal && !dictationSignal.aborted) {
+        this.serverManager.holdForDictation(modelPath, dictationSignal);
+      }
+      if (systemPrompt && !dictationSignal?.aborted) {
+        await this.serverManager.prewarmPrompt(systemPrompt, dictationSignal);
+      }
       debugLogger.info("llama-server pre-warmed", { modelId });
       return true;
     } catch (error) {
+      if (dictationSignal && SERVER_LEFT_ALONE_CODES.has(error.code)) return false;
       debugLogger.warn("Failed to pre-warm llama-server", { error: error.message });
       return false;
     }
@@ -574,4 +1070,5 @@ module.exports = {
   default: new ModelManager(),
   ModelError,
   ModelNotFoundError,
+  LLM_DISK_SPACE_FACTOR,
 };

@@ -15,6 +15,9 @@
     "preload.js",
     "package.json",
     "brand/**/*",
+    "!brand/test/**",
+    "!brand/docs/**",
+    "!brand/msi/**",
     "node_modules/**/*",
     "src/dist/**/*",
     "src/helpers/**/*",
@@ -89,8 +92,27 @@
   ],
   "win": {
     "icon": "brand/assets/voxee.ico",
-    "azureSignOptions": null
+    "azureSignOptions": null,
+    "artifactName": "${productName}-${version}.${ext}",
+    "extraResources": [
+      { "from": "brand/msi/voxee-machine-config.ps1", "to": "voxee-machine-config.ps1" }
+    ]
   },
+  "nsis": {
+    "artifactName": "${productName}-Setup-${version}.${ext}"
+  },
+  "msi": {
+    "oneClick": true,
+    "perMachine": true,
+    "runAfterFinish": false,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true,
+    "upgradeCode": "AE310E82-D7E9-400E-B3B1-90700F83EE45",
+    "additionalWixArgs": ["-ext", "WixUtilExtension"],
+    "warningsAsErrors": false,
+    "artifactName": "${productName}-${version}.${ext}"
+  },
+  "msiProjectCreated": "brand/msi/msiProjectCreated.js",
   "mac": {
     "identity": null,
     "notarize": false
@@ -98,5 +120,5 @@
   "linux": {
     "icon": "brand/assets/voxee.png"
   },
-  "publish": { "provider": "github", "owner": "Oxeegen", "repo": "VOxee" }
+  "publish": { "provider": "github", "owner": "Oxeegen", "repo": "VOxee", "releaseType": "release" }
 }

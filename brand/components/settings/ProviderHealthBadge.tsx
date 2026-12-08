@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Loader2 } from "lucide-react";
+import { Loader2 } from "@/components/icons";
 import { buildApiUrl } from "@/config/constants";
 import type { BrandRegionId } from "@brand/config/brand";
 import { openApiKeySettings } from "@brand/utils/settingsNav";
