@@ -1,120 +1,118 @@
-# Déployer VOxee sur un parc (VDI, GPO, Intune)
+# Deploying VOxee across a fleet (VDI, GPO, Intune)
 
-Ce guide s'adresse aux administrateurs. Il explique comment installer VOxee pour tous les
-utilisateurs d'une machine et lui fournir à l'avance la région et la clé API Oxeegen. Ainsi
-configuré, VOxee est prêt dès le premier lancement : l'utilisateur ne voit que la visite guidée,
-sans rien à saisir.
+This guide is for administrators. It explains how to install VOxee for every user of a machine
+and provide the Oxeegen region and API key in advance. Configured this way, VOxee is ready from
+the first launch: the user only sees the guided tour, with nothing to enter.
 
-## 1. Le principe : le fichier machine
+## 1. How it works: the machine file
 
-VOxee lit à chaque démarrage un fichier commun à tous les utilisateurs de la machine :
+On every start, VOxee reads a file shared by all users of the machine:
 
-| Système | Chemin |
+| System | Path |
 |---|---|
 | Windows | `C:\ProgramData\VOxee\oxeegen.env` |
 | macOS | `/Library/Application Support/VOxee/oxeegen.env` |
 | Linux | `/etc/voxee/oxeegen.env` |
 
 ```ini
-OXEEGEN_REGION=eu              # eu, us ou both
-OXEEGEN_API_KEY=sk-...         # clé de la région
-# Pour both, une clé par région :
+OXEEGEN_REGION=eu              # eu, us or both
+OXEEGEN_API_KEY=sk-...         # the region's key
+# With both, one key per region:
 # OXEEGEN_EU_API_KEY=sk-...
 # OXEEGEN_US_API_KEY=sk-...
 ```
 
-Quand ce fichier est valide :
+When this file is valid:
 
-- l'onboarding se réduit à la visite guidée ;
-- tous les modules (transcription, nettoyage, agent, traduction, notes) utilisent la région
-  indiquée (l'UE d'abord avec `both`) ;
-- dans Réglages → Clé API Oxeegen, la clé apparaît comme « Définie par votre administrateur » et
-  ne peut pas être modifiée.
+- onboarding is reduced to the guided tour;
+- every feature (transcription, cleanup, agent, translation, notes) uses the given region (the
+  EU first with `both`);
+- in Settings → Oxeegen API key, the key shows as "Set by your administrator" and can't be
+  changed.
 
-Un fichier invalide (région inconnue, clé absente ou contenant un espace) est ignoré :
-l'utilisateur retrouve l'onboarding complet. Le journal de l'app indique la raison, sans jamais
-citer la clé : `[voxee] the managed Oxeegen connection in … is not applied: …`.
+An invalid file (unknown region, missing key, or a key containing a space) is ignored: the user
+gets the full onboarding. The app log gives the reason, never quoting the key:
+`[voxee] the managed Oxeegen connection in … is not applied: …`.
 
-Le fichier est lu au démarrage. Après une nouvelle clé, l'utilisateur doit quitter VOxee, icône
-de la zone de notification comprise.
+The file is read at startup. After a key change, the user must quit VOxee, including its
+notification area icon.
 
-Il existe trois façons de déposer ce fichier, détaillées ci-dessous.
+There are three ways to put this file in place, described below.
 
-## 2. Avec le `.msi` (recommandé pour Intune, SCCM, scripts)
+## 2. With the `.msi` (recommended for Intune, SCCM, scripts)
 
-Le `.msi` (`VOxee-X.Y.Z.msi`, publié avec chaque release) installe VOxee pour toute la machine
-dans `C:\Program Files\VOxee`, sans interface. Il accepte ces propriétés :
+The `.msi` (`VOxee-X.Y.Z.msi`, published with each release) installs VOxee for the whole machine
+in `C:\Program Files\VOxee`, without any UI. It accepts these properties:
 
-| Propriété | Rôle |
+| Property | Purpose |
 |---|---|
-| `OXEEGEN_REGION` | `eu`, `us` ou `both` (`eu` par défaut si une clé est fournie) |
-| `OXEEGEN_API_KEY` | Clé de la région (une seule région) |
-| `OXEEGEN_EU_API_KEY`, `OXEEGEN_US_API_KEY` | Une clé par région (obligatoires avec `both`) |
+| `OXEEGEN_REGION` | `eu`, `us` or `both` (`eu` by default when a key is given) |
+| `OXEEGEN_API_KEY` | The region's key (single region) |
+| `OXEEGEN_EU_API_KEY`, `OXEEGEN_US_API_KEY` | One key per region (required with `both`) |
 
 ```bat
 msiexec /i VOxee-1.3.0.msi /qn OXEEGEN_REGION=eu OXEEGEN_API_KEY=sk-...
 msiexec /i VOxee-1.3.0.msi /qn OXEEGEN_REGION=both OXEEGEN_EU_API_KEY=sk-... OXEEGEN_US_API_KEY=sk-...
 ```
 
-- La commande doit être lancée en administrateur (sinon code 1925).
-- Les clés sont des propriétés cachées : elles n'apparaissent dans aucun journal msiexec, même
-  avec `/l*v`.
-- Une région ou une clé invalide fait échouer l'installation (code 1603) et rien n'est installé.
-- **Mêmes fichiers, nouvelle clé :** relancez avec `REINSTALL=ALL REINSTALLMODE=vomus` et les
-  nouvelles propriétés.
-- **Mise à jour :** déployez le `.msi` suivant. VOxee installé par `.msi` ne se met jamais à jour
-  tout seul. Un `.msi` déployé sans propriétés conserve le fichier machine existant.
-- **Désinstallation :** le fichier machine est conservé, les données des utilisateurs aussi.
+- Run the command as an administrator (otherwise error 1925).
+- The keys are hidden properties: they appear in no msiexec log, even with `/l*v`.
+- An invalid region or key fails the installation (error 1603) and nothing is installed.
+- **Same files, new key:** run again with `REINSTALL=ALL REINSTALLMODE=vomus` and the new
+  properties.
+- **Updates:** deploy the next `.msi`. VOxee installed from the `.msi` never updates itself. A
+  `.msi` deployed without properties keeps the existing machine file.
+- **Uninstall:** the machine file is kept, and so is user data.
 
-## 3. Par GPO, avec un `.mst`
+## 3. Through GPO, with a `.mst`
 
-L'installation logicielle par GPO ne transmet pas de propriétés msiexec. Le script
-`new-voxee-mst.ps1`, publié avec le `.msi`, fabrique une transformation pour un client :
+GPO software installation can't pass msiexec properties. The `new-voxee-mst.ps1` script,
+published with the `.msi`, builds a transform for a customer:
 
 ```powershell
-.\new-voxee-mst.ps1 -Msi .\VOxee-1.3.0.msi -Region eu -Out .\client-a.mst
+.\new-voxee-mst.ps1 -Msi .\VOxee-1.3.0.msi -Region eu -Out .\customer-a.mst
 ```
 
-- La clé est demandée masquée. **Collez-la par clic droit** : Ctrl+V peut corrompre une saisie
-  masquée.
-- Le même `.mst` s'applique aux `.msi` suivants (pas de contrôle de produit ni de version).
-- Déclarez le `.mst` dans l'onglet Modifications du package, en mode **Avancé**, dès sa création :
-  on ne peut pas l'ajouter après coup.
-- En ligne de commande : `msiexec /i VOxee-1.3.0.msi TRANSFORMS=client-a.mst /qn`.
-- **La clé est en clair dans le `.mst`.** Restreignez le partage aux ordinateurs du client.
+- The key is prompted for, masked. **Paste it with a right-click**: Ctrl+V can corrupt masked
+  input.
+- The same `.mst` applies to later `.msi` versions (no product or version check).
+- Add the `.mst` on the package's Modifications tab, in **Advanced** mode, when you create the
+  package: it can't be added afterwards.
+- From the command line: `msiexec /i VOxee-1.3.0.msi TRANSFORMS=customer-a.mst /qn`.
+- **The key is in plain text in the `.mst`.** Restrict the share to the customer's computers.
 
-## 4. Image VDI ou installeur classique
+## 4. VDI image or regular installer
 
-Avec le `setup.exe` (qui, lui, se met à jour automatiquement) :
+With `setup.exe` (which does update itself automatically):
 
 ```bat
 VOxee-Setup-1.3.0.exe /S /allusers
 powershell -ExecutionPolicy Bypass -File voxee-machine-config.ps1 -Region eu -ApiKey sk-...
 ```
 
-`voxee-machine-config.ps1` est publié avec chaque release et installé dans le dossier
-`resources` de VOxee. Lancé en administrateur, il écrit le fichier machine avec les bons droits :
-lecture pour les utilisateurs, écriture pour SYSTEM et les administrateurs. Vous pouvez aussi
-déposer le fichier vous-même, par GPO de fichiers ou dans l'image VDI.
+`voxee-machine-config.ps1` is published with each release and installed in VOxee's `resources`
+folder. Run as an administrator, it writes the machine file with the right permissions: read for
+users, write for SYSTEM and administrators. You can also put the file in place yourself, with a
+GPO file preference or in the VDI image.
 
-Avec des profils non persistants, c'est le fichier machine qui évite de refaire la configuration
-à chaque session : déposez-le dans l'image, pas dans le profil.
+With non-persistent profiles, the machine file is what saves redoing the setup every session:
+put it in the image, not in the profile.
 
-## 5. Sécurité
+## 5. Security
 
-- La clé est lisible par tous les utilisateurs de la machine. C'est voulu : VOxee tourne sous le
-  compte de chacun.
-- Au démarrage, VOxee recopie la clé dans les réglages chiffrés de l'utilisateur (DPAPI), pour
-  les modules qui la lisent.
-- Le `.msi` n'est pas signé. SmartScreen peut avertir lors d'une installation manuelle, pas lors
-  d'un déploiement GPO ou Intune.
+- Every user of the machine can read the key. This is by design: VOxee runs under each user's
+  account.
+- At startup, VOxee copies the key into the user's encrypted settings (DPAPI), for the features
+  that read it there.
+- The `.msi` is not signed. SmartScreen may warn on a manual install, not on a GPO or Intune
+  deployment.
 
-## 6. Dépannage
+## 6. Troubleshooting
 
-| Symptôme | Piste |
+| Symptom | What to check |
 |---|---|
-| Code 1603 | Relancez avec `/l*v` et cherchez `Return value 3` : région invalide, clé absente pour une région, ou clé contenant un espace ou un guillemet |
-| Code 1925 | La commande n'est pas lancée en administrateur |
-| Code 1618 | Une autre installation est en cours |
-| L'onboarding complet s'affiche | Le fichier existe-t-il ? La région est-elle `eu`, `us` ou `both` ? Chaque région a-t-elle sa clé ? Voir le journal de l'app |
-| Erreur d'authentification | Clé d'une autre région (une clé EU ne marche pas sur le serveur US), ou clé tronquée au collage |
+| Error 1603 | Run again with `/l*v` and look for `Return value 3`: invalid region, missing key for a region, or a key containing a space or a quote |
+| Error 1925 | The command wasn't run as an administrator |
+| Error 1618 | Another installation is in progress |
+| The full onboarding shows | Does the file exist? Is the region `eu`, `us` or `both`? Does each region have its key? See the app log |
+| Authentication error | A key for another region (an EU key doesn't work on the US server), or a key cut off when pasted |
